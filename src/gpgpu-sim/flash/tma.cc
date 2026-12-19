@@ -3172,8 +3172,7 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
         .bulk_wait_num = 0,
         .bulk_wait_read_only = false,
         .multicast_cluster = multicast_cluster,
-        .load_mode = static_cast<inst_t::tma_static_info_t::load_mode_t>(
-            load_mode),
+        .load_mode = inst_t::tma_static_info_t::TMA_LOAD_TILE,
     };
     pI->set_tma_static_info(tma_static_info);
 

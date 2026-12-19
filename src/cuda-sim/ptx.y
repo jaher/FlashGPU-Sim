@@ -109,7 +109,6 @@ class ptx_recognizer;
 %token  F16X2_TYPE
 %token  BF16X2_TYPE
 %token  BF16_TYPE
-%token  BF16X2_TYPE
 %token  TF32_TYPE
 %token  E4M3X2_TYPE
 %token  E5M2X2_TYPE
@@ -322,15 +321,8 @@ class ptx_recognizer;
 %token	IM2COL_W128_OPTION;
 %token	IM2COL_NO_OFFS_OPTION;
 %token	IM2COL_NO_OFFS_W_OPTION;
-%token	FRACTIONAL_OPTION;
-%token	RANGE_OPTION;
 %token	RANGE_FABRIC_OPTION;
 %token	FABRIC_OPTION;
-%token	CVT_OPTION;
-%token	EVICT_LAST_OPTION;
-%token	EVICT_NORMAL_OPTION;
-%token	EVICT_FIRST_OPTION;
-%token	EVICT_UNCHANGED_OPTION;
 %token	GLOBAL_ADDRESS_OPTION;
 %token	RANK_OPTION;
 %token	BOX_DIM_OPTION;
@@ -680,7 +672,6 @@ scalar_type: S4_TYPE { recognizer->add_scalar_type_spec( S4_TYPE ); }
 	| E4M3X2_TYPE  { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
 	| E5M2X2_TYPE  { recognizer->add_scalar_type_spec( E5M2X2_TYPE ); }
 	| E2M1X2_TYPE  { recognizer->add_scalar_type_spec( E2M1X2_TYPE ); }
-	| BF16X2_TYPE  { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
 	| E2M3X2_TYPE { recognizer->add_scalar_type_spec( E2M3X2_TYPE ); }
 	| E3M2X2_TYPE { recognizer->add_scalar_type_spec( E3M2X2_TYPE ); }
@@ -910,15 +901,8 @@ option: type_spec
 	| IM2COL_W128_OPTION { recognizer->add_option(IM2COL_W128_OPTION); }
 	| IM2COL_NO_OFFS_OPTION { recognizer->add_option(IM2COL_NO_OFFS_OPTION); }
 	| IM2COL_NO_OFFS_W_OPTION { recognizer->add_option(IM2COL_NO_OFFS_W_OPTION); }
-	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
-	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
 	| RANGE_FABRIC_OPTION { recognizer->add_option(RANGE_OPTION); recognizer->add_option(FABRIC_OPTION); }
 	| FABRIC_OPTION { recognizer->add_option(FABRIC_OPTION); }
-	| CVT_OPTION { recognizer->add_option(CVT_OPTION); }
-	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
-	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
-	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
-	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
 	| GLOBAL_ADDRESS_OPTION { recognizer->add_option(GLOBAL_ADDRESS_OPTION); }
 	| RANK_OPTION { recognizer->add_option(RANK_OPTION); }
 	| BOX_DIM_OPTION { recognizer->add_option(BOX_DIM_OPTION); }
