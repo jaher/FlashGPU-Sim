@@ -32,6 +32,7 @@ sources = [
   "integration/scalar_opcodes_minmax_test.cu",
   "integration/vector_add_test.cu",
   "integration/device_properties_test.cu",
+  "integration/texture_surface_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/occupancy_limits_test.cu",
   "barrier/named_barrier_test.cu",
