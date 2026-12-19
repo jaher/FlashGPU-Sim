@@ -26,6 +26,7 @@ sources = [
   "integration/rsqrt_cvt_bfind_test.cu",
   "integration/fp64_dmma_test.cu",
   "integration/warp_collective_ptx_test.cu",
+  "integration/cooperative_launch_cudart_test.cu",
   "integration/cta_reduction_negation_test.cu",
   "integration/float_minmax_three_input_test.cu",
   "integration/vector_add_test.cu",
