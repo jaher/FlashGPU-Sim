@@ -522,6 +522,12 @@ __global__ void dsm_mapa_after_peer_exit_kernel(volatile int *ready) {
     ready[0] = 1;
     __threadfence_system();
     mbarrier_try_wait_local(&bar, 0);
+    // With zero-latency DSM transport the arrive can be delivered before
+    // the producer CTA has retired; give it time to exit so the mapa
+    // below really targets a gone CTA.
+    const unsigned long long start = clock64();
+    while (clock64() - start < 20000ull) {
+    }
     (void)mapa_u64(smem, /*rank=*/0);
     return;
   }
