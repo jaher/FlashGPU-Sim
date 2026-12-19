@@ -110,4 +110,6 @@ sources = [
   "unit/tcgen05_narrow_mma_test.cc",
   "unit/tcgen05_sparse_cta2_test.cc",
   "unit/tma_layout_test.cc",
+  "unit/tcgen05_cp_test.cc",
+  "integration/tcgen05_cp_decompress_multicast_test.cu",
 ]
