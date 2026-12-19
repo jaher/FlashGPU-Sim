@@ -422,7 +422,7 @@ typedef std::map<unsigned, CUevent_st *> event_tracker_t;
 int CUevent_st::m_next_event_uid;
 event_tracker_t g_timer_events;
 
-__host__ cudaError_t CUDARTAPI cudaMemcpy3D(
+extern "C" __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
     const struct cudaMemcpy3DParms *p);
 
 #include "cuda_graph.inc"

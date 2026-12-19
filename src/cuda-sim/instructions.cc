@@ -427,6 +427,52 @@ static inline uint16_t f16_minmax_lane(uint16_t a_bits, uint16_t b_bits,
   return ((a > b) == is_max) ? a_bits : b_bits;
 }
 
+// Scalar bf16 arithmetic: operands carry the 16-bit bf16 pattern in the low
+// half of the register.  Conversion to f32 is exact; conversion back rounds
+// per rounding_mode (rn is round-to-nearest-even), canonicalises NaN to
+// 0x7fc0, and preserves the sign of zero and infinity.
+static inline float f32_from_bf16_bits(uint16_t bits) {
+  return f32_from_bits(static_cast<uint32_t>(bits) << 16);
+}
+static inline uint16_t bf16_bits_from_f32(float value,
+                                          unsigned rounding_mode) {
+  if (std::isnan(value)) return 0x7fc0u;
+  uint32_t bits = bits_from_f32(value);
+  uint32_t hi = bits >> 16;
+  uint32_t lo = bits & 0xffffu;
+  if (lo == 0) return static_cast<uint16_t>(hi);
+  bool negative = (bits >> 31) != 0;
+  switch (rounding_mode) {
+    case RZ_OPTION:
+    case RZI_OPTION:
+      break;  // truncate toward zero
+    case RM_OPTION:
+    case RMI_OPTION:
+      if (negative) hi += 1;
+      break;
+    case RP_OPTION:
+    case RPI_OPTION:
+      if (!negative) hi += 1;
+      break;
+    case RN_OPTION:
+    case RNI_OPTION:
+    default:
+      if (lo > 0x8000u || (lo == 0x8000u && (hi & 1u))) hi += 1;
+      break;
+  }
+  return static_cast<uint16_t>(hi);
+}
+static inline uint16_t bf16_arith_result(float value, bool sat,
+                                         unsigned rounding_mode) {
+  if (sat) {
+    if (std::isnan(value) || value <= 0.0f)
+      value = 0.0f;
+    else if (value > 1.0f)
+      value = 1.0f;
+  }
+  return bf16_bits_from_f32(value, rounding_mode);
+}
+
 void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
   assert(reg != NULL);
   if (reg->name() == "_") return;
@@ -1227,6 +1273,10 @@ void abs_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F32_TYPE:
       d.f32 = my_abs(a.f32);
       break;
+    case F16_TYPE:
+    case BF16_TYPE:
+      d.u64 = a.u64 & 0x7fffu;
+      break;
     case F64_TYPE:
     case FF64_TYPE:
       d.f64 = my_abs(a.f64);
@@ -1400,6 +1450,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 + src2_data.f16;
       break;  // assert(0); break;
+    case BF16_TYPE:
+      data.u64 = bf16_arith_result(
+          f32_from_bf16_bits(static_cast<uint16_t>(src1_data.u64)) +
+              f32_from_bf16_bits(static_cast<uint16_t>(src2_data.u64)),
+          pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F16X2_TYPE: {
       bool ftz = false;
       for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
@@ -2588,7 +2644,10 @@ void brev_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
 void brkpt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // PTX brkpt is a breakpoint for an attached debugger; with no debugger
+  // it has no architectural effect and execution continues.
+  (void)pI;
+  (void)thread;
 }
 
 unsigned trunc(unsigned num, unsigned precision) {
@@ -5798,6 +5857,16 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       fesetround(orig_rm);
       break;
     }
+    case BF16_TYPE: {
+      assert(use_carry == false);
+      float fa = f32_from_bf16_bits(static_cast<uint16_t>(a.u64));
+      float fb = f32_from_bf16_bits(static_cast<uint16_t>(b.u64));
+      float fc = f32_from_bf16_bits(static_cast<uint16_t>(c.u64));
+      float r = pI->get_opcode() == FMA_OP ? std::fma(fa, fb, fc)
+                                           : fa * fb + fc;
+      d.u64 = bf16_arith_result(r, pI->saturation_mode() != 0, rounding_mode);
+      break;
+    }
     case F32_TYPE: {
       assert(use_carry == false);
       int orig_rm = fegetround();
@@ -6752,6 +6821,12 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
                             pI->saturation_mode() != 0, rounding_mode);
       break;
     }
+    case BF16_TYPE:
+      d.u64 = bf16_arith_result(
+          f32_from_bf16_bits(static_cast<uint16_t>(a.u64)) *
+              f32_from_bf16_bits(static_cast<uint16_t>(b.u64)),
+          pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F32_TYPE: {
       int orig_rm = fegetround();
       switch (rounding_mode) {
@@ -6862,6 +6937,9 @@ void neg_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = 0.0f - src1_data.f16;
       break;  // assert(0); break;
+    case BF16_TYPE:
+      data.u64 = (src1_data.u64 & 0x7fffu) | (~src1_data.u64 & 0x8000u);
+      break;
     case F32_TYPE:
       data.f32 = 0.0f - src1_data.f32;
       break;
@@ -8649,6 +8727,14 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
                                pI->rounding_mode());
       break;
     }
+    case BF16_TYPE: {
+      unsigned rounding_mode = pI->rounding_mode();
+      data.u64 = bf16_arith_result(
+          f32_from_bf16_bits(static_cast<uint16_t>(src1_data.u64)) -
+              f32_from_bf16_bits(static_cast<uint16_t>(src2_data.u64)),
+          pI->saturation_mode() != 0, rounding_mode);
+      break;
+    }
     case F32X2_TYPE: {
       uint32_t s1lo = static_cast<uint32_t>(src1_data.u64 & 0xFFFFFFFFu);
       uint32_t s1hi = static_cast<uint32_t>(src1_data.u64 >> 32);
@@ -9811,6 +9897,10 @@ void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void trap_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // PTX trap aborts the kernel (unspecified launch failure on hardware).
+  // There is no resumable state, so fail closed with a clear diagnostic.
+  (void)thread;
+  printf("GPGPU-Sim PTX: trap instruction executed; aborting kernel\n");
   inst_not_implemented(pI);
 }
 // ---------------------------------------------------------------------------
