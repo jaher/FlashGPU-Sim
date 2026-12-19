@@ -1173,7 +1173,7 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
     case BF16X2_TYPE:
       size = 32;  // Two bf16 values packed in 32 bits
       basic_type = -1;
-      return 24;
+      return 29;  // 22=E4M3_TYPE, 24=E4M3X2_TYPE in the composed tree
     case F32X2_TYPE:
       size = 64;  // two f32 values packed in 64 bits
       basic_type = -1;

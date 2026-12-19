@@ -107,6 +107,7 @@ class ptx_recognizer;
 %token  U64_TYPE
 %token  F16_TYPE
 %token  F16X2_TYPE
+%token  BF16X2_TYPE
 %token  BF16_TYPE
 %token  BF16X2_TYPE
 %token  TF32_TYPE
