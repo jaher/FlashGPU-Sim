@@ -2634,7 +2634,7 @@ __host__ cudaError_t CUDARTAPI cudaUserObjectRelease(
     cudaUserObject_t object, unsigned int count) {
   std::lock_guard<std::mutex> guard(registry().lock);
   UserObject *o = reinterpret_cast<UserObject *>(object);
-  if (!o || !registry().user_objects.count(o))
+  if (!o || !registry().user_objects.count(o) || count > o->refcount)
     return g_last_cudaError = cudaErrorInvalidValue;
   release_user_object_locked(o, count);
   return g_last_cudaError = cudaSuccess;
