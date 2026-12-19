@@ -88,6 +88,7 @@ sources = [
   "integration/cooperative_launch_cudart_test.cu",
   "integration/cta_reduction_negation_test.cu",
   "integration/float_minmax_three_input_test.cu",
+  "integration/scalar_opcodes_minmax_test.cu",
   "integration/vector_add_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/occupancy_limits_test.cu",

@@ -1445,6 +1445,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case WGMMA_COMMIT_GROUP_OP:
   case WGMMA_WAIT_GROUP_OP:
   case SETMAXNREG_OP:
+  case NANOSLEEP_OP:
   case GRIDDEPCONTROL_OP:
   case TCGEN05_ALLOC_OP:
   case TCGEN05_DEALLOC_OP:
@@ -1471,6 +1472,12 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case CNOT_OP:
   case CVTA_OP:
   case DP4A_OP:
+  case DP2A_OP:
+  case LOP3_OP:
+  case BMSK_OP:
+  case SZEXT_OP:
+  case TESTP_OP:
+  case CREATEPOLICY_OP:
   case ISSPACEP_OP:
   case MAPA_OP:
   case MOV_OP:

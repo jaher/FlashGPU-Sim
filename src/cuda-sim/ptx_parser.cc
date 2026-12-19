@@ -642,6 +642,8 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
     case F16X2_TYPE:
     case BF16X2_TYPE:
     case TF32_TYPE:
+    case F16X2_TYPE:
+    case BF16X2_TYPE:
       g_size = 4;
       break;
     case F32X2_TYPE:
@@ -672,9 +674,10 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == WGMMA_MMA_ASYNC_SP_OP) ||
             (g_opcode == CLC_QUERY_IS_CANCELED_OP) ||
             (g_opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
-            (g_opcode == DP4A_OP) || (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
-        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax, dp4a and "
-        "clusterlaunchcontrol.query_cancel can have "
+            (g_opcode == DP4A_OP) || (g_opcode == DP2A_OP) ||
+            (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
+        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax, dp2a, "
+        "dp4a and clusterlaunchcontrol.query_cancel can have "
         "more than one type specifier.");
   }
   g_scalar_type_spec = type_spec;
