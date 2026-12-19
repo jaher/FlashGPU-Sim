@@ -437,6 +437,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.gtu	TC; return GTU_OPTION;
 \.geu	TC; return GEU_OPTION;
 \.num	TC; return NUM_OPTION;
+\.NaN	TC; return REDUX_NAN_OPTION;
 \.nan	TC; return NAN_OPTION;
 \.NaN	TC; return NAN_OPTION;
 
