@@ -1492,7 +1492,6 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case BMSK_OP:
   case SZEXT_OP:
   case TESTP_OP:
-  case CREATEPOLICY_OP:
   case ISSPACEP_OP:
   case MAPA_OP:
   case MOV_OP:

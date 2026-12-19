@@ -113,7 +113,6 @@ class ptx_recognizer;
 %token  E4M3X2_TYPE
 %token  E5M2X2_TYPE
 %token  E2M1X2_TYPE
-%token  BF16X2_TYPE
 %token  E4M3_TYPE
 %token  E5M2_TYPE
 %token  F32_TYPE
