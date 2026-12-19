@@ -1214,10 +1214,6 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 8;
       basic_type = -1;
       return 26;
-    case BF16X2_TYPE:
-      size = 32;
-      basic_type = -1;
-      return 27;
     case E4M3_TYPE:
       size = 8;
       basic_type = -1;
