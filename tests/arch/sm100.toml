@@ -38,6 +38,7 @@ sources = [
   "integration/shared_atomic_address_test.cu",
   "integration/ptx_red_test.cu",
   "integration/cluster_basic_test.cu",
+  "integration/tcgen05_sparse_cta2_test.cu",
   "integration/cluster_launch_api_test.cu",
   "integration/cluster_launch_sm100_test.cu",
   "integration/cluster_launch_topology_test.cu",
@@ -101,4 +102,5 @@ sources = [
   "unit/tcgen05_ldst_test.cc",
   "unit/tcgen05_timing_test.cc",
   "unit/tcgen05_narrow_mma_test.cc",
+  "unit/tcgen05_sparse_cta2_test.cc",
 ]
