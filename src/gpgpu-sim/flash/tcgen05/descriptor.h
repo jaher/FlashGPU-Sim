@@ -19,6 +19,8 @@ enum tcgen05_mma_kind_t {
   TCGEN05_MMA_KIND_MXF8F6F4 = 3,
   TCGEN05_MMA_KIND_MXF4 = 4,
   TCGEN05_MMA_KIND_MXF4NVF4 = 5,
+  TCGEN05_MMA_KIND_TF32 = 6,
+  TCGEN05_MMA_KIND_UNKNOWN = 7,
 };
 
 // atype/btype encodings for .kind::f8f6f4 and .kind::mxf8f6f4
@@ -82,18 +84,8 @@ struct tcgen05_mma_descriptor_t {
   uint32_t k = 0;
 };
 
-enum tcgen05_mma_kind_t {
-  TCGEN05_MMA_KIND_F16,
-  TCGEN05_MMA_KIND_TF32,
-  TCGEN05_MMA_KIND_I8,
-  TCGEN05_MMA_KIND_F8F6F4,
-  TCGEN05_MMA_KIND_MXF8F6F4,
-  TCGEN05_MMA_KIND_MXF4,
-  TCGEN05_MMA_KIND_MXF4NVF4,
-  TCGEN05_MMA_KIND_UNKNOWN
-};
 
-enum tcgen05_ldst_shape_t {
+enum tcgen05_ldst_shape_kind_t {
   TCGEN05_LDST_SHAPE_16X64B,
   TCGEN05_LDST_SHAPE_16X128B,
   TCGEN05_LDST_SHAPE_16X256B,
@@ -108,18 +100,18 @@ uint32_t tcgen05_mma_dense_k(tcgen05_mma_kind_t kind);
 // nullptr when (kind, cta_group, sparse, M, N, K) is a PTX-legal dense or
 // sparse tcgen05.mma shape (the .ws forms are not parsed); otherwise a
 // static string naming the violated constraint. Legality is not the same
-// as simulator support: only dense kind::f16 cta_group::1 executes.
+// as simulator support.
 const char *tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
                                     bool sparse, uint32_t m, uint32_t n,
                                     uint32_t k);
 // b32 registers per thread for a tcgen05.ld/st shape x .num combination,
 // or 0 when the combination is not PTX-legal (vector would exceed the
 // 128-register-per-thread limit).
-unsigned tcgen05_ldst_registers_per_thread(tcgen05_ldst_shape_t shape,
+unsigned tcgen05_ldst_registers_per_thread(tcgen05_ldst_shape_kind_t shape,
                                            unsigned num);
 // nullptr when shape/.num/vector length agree; otherwise a static string
 // naming the violated constraint.
-const char *tcgen05_ldst_shape_error(tcgen05_ldst_shape_t shape, unsigned num,
+const char *tcgen05_ldst_shape_error(tcgen05_ldst_shape_kind_t shape, unsigned num,
                                      unsigned vector_nelem);
 
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
