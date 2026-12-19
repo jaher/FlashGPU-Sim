@@ -172,7 +172,8 @@ TEST(TmaDescriptorValidationTest, IllegalDescriptors) {
   tm.fields.globalAddress += 8; // not 16-byte aligned
   expect_bad(tm);
   tm = make_desc();
-  tm.fields.tensorDataType = 13; // sub-byte packed type
+  tm.fields.tensorDataType = 16; // unknown element type (13-15 are
+                                 // the sub-byte packed types)
   expect_bad(tm);
   tm = make_desc();
   tm.fields.interleave = 3;

@@ -81,6 +81,7 @@ sources = [
   "mma/mma_fp8_test.cu",
   # Warp-level MMA tests.
   "mma/mma_s8_test.cu",
+  "tma/tma_remaining_layout_test.cu",
 
   # SM100 standalone calibration microbenchmarks.
   "microbench/tma/tma_throughput_bench.cu",
@@ -90,6 +91,7 @@ sources = [
   "unit/cache_invalidation_test.cc",
   "unit/dram_bandwidth_test.cc",
   "unit/fa4_opaque_tensormap_test.cc",
+  "unit/tma_packed_layout_test.cc",
   "unit/l2_bandwidth_test.cc",
   "unit/l2_multi_issue_ports_test.cc",
   "unit/l2_tma_coalescing_test.cc",

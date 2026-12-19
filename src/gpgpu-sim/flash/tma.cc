@@ -3,9 +3,8 @@
 #include "tb_cluster.h"
 #include "tcgen05.h"
 #include "tensormap.h"
-#include "tma_im2col.h"
-#include "tma_layout.h"
 #include "tma_opaque_tensormap.h"
+#include "tma_packed_layout.h"
 #include "tma_reduction.h"
 #include "tma_store_source.h"
 #include <algorithm>
@@ -521,8 +520,8 @@ static void parse_tensor_coords(ptx_thread_info *thread,
 // Validate tensormap and dimension match.  tile_mode=false for the
 // im2col family: its descriptor repurposes the boxDim slots
 // (pixelsPerColumn, packed pixel-box corners), so the tile-descriptor
-// legality table in validate() does not apply; make_tma_im2col_plan
-// validates those fields instead.
+// legality table in validate() does not apply; tma_validate_descriptor
+// (tma_packed_layout.h) validates those fields instead.
 // Returns true if valid, false otherwise
 static bool validate_tensormap(uint64_t tensormap_addr,
                                const tensormap_descriptor_t &tensormap,
@@ -618,375 +617,121 @@ cache_tensormap_descriptor(inst_t::tma_dyn_info_t &tma_dyn_info,
 //=============================================================================
 
 struct tma_agu_state_t {
-  // Mode and completion state
-  bool is_tensor = false;       // true=tensor mode, false=linear mode
-  bool done = true;             // true=iteration complete
-  bool is_fill_request = false; // true=current request is OOB fill
+  bool is_tensor = false;
+  bool done = true;
+  bool is_fill_request = false; // true=current request is OOB/padding fill
 
-  // Tensor mode state (multi-dimensional tile traversal)
-  uint32_t num_dims = 0;            // Number of dimensions (1-5)
-  uint32_t elem_size = 0;           // Element size in bytes
-  uint32_t box_dim[5] = {0}; // Loaded tile dimensions (box / traversal)
-  uint32_t element_stride[5] = {1, 1, 1, 1, 1}; // Traversal strides
-  uint32_t global_dim[5] = {0};     // Global tensor dimensions
-  int32_t start_coords[5] = {0};    // Starting coordinates of this tile
-  uint64_t global_strides[5] = {0}; // Byte step per loaded element, per dim
-  uint32_t tile_coords[5] = {0};    // Current position within tile (odometer)
-  uint64_t curr_row_addr = 0;       // Base physical address of current row
-  uint32_t offset_in_row = 0;       // Byte offset within current row
-  uint32_t row_bytes = 0;           // Total bytes in a row (dim0 extent)
+  // Tensor mode: the shared segment plan (see tma_packed_layout.h).
+  // Segment smem_size values sum to the tile size; a valid padded
+  // sub-byte segment first emits its global bytes, then the padding
+  // difference as fill, so byte accounting matches complete-tx.
+  std::vector<flash_gpgpu_sim::tma_segment> segments;
+  size_t segment_index = 0;
+  uint32_t segment_offset = 0; // accounting bytes emitted in segment
 
-  // Cached OOB state (avoids per-sector dimension traversal)
-  bool row_is_oob = false;            // Higher-dim OOB: entire row is fill
-  uint32_t valid_row_start_bytes = 0; // First valid dim0 byte in the tile row
-  uint32_t valid_row_end_bytes = 0;   // One-past-last valid dim0 byte
-
-  // tile::gather4/scatter4: four rows selected by explicit coordinates.
-  bool gather_scatter4 = false;
-  int32_t gather_rows[4] = {0, 0, 0, 0};
-  uint64_t gather_base_addr = 0; // globalAddress + col * elem_size
 
   // Linear mode state (simple 1D address range)
-  uint64_t linear_addr = 0;      // Current address
-  uint32_t linear_remaining = 0; // Remaining bytes
-
-  // Im2col mode state: precomputed per-pixel segments (address, bytes,
-  // is_fill).  The enumeration is shared with the functional transfer so
-  // timing traffic covers exactly the pixels the functional path moves.
-  bool is_im2col = false;
-  std::vector<std::tuple<uint64_t, uint32_t, bool>> im2col_segments;
-  size_t im2col_segment_index = 0;
-  uint32_t im2col_segment_offset = 0;
+  uint64_t linear_addr = 0;
+  uint32_t linear_remaining = 0;
 };
 
 class tma_agu_unit_t {
 public:
   void init_tensor(tma_agu_state_t &state, const tensormap_descriptor_t &tm,
                    const int32_t start_coords[5],
+                   flash_gpgpu_sim::tma_load_mode mode,
+                   const int32_t im2col_info[3],
                    bool gather_scatter4 = false) {
-
     if (!tm.is_valid()) {
       assert(false && "TMA AGU ERROR: Invalid tensormap in init_tensor");
     }
-
-    state = tma_agu_state_t(); // Reset to defaults
+    state = tma_agu_state_t();
     state.is_tensor = true;
-    state.num_dims = tm.num_dims();
-    state.elem_size = tm.get_element_size();
-
-    // Cache loaded box dimensions and global dimensions.  The bounding
-    // box spans boxDim positions stepped by the traversal stride, so the
-    // tile holds ceil(boxDim / stride) elements per dimension.
-    for (uint32_t d = 0; d < state.num_dims; d++) {
-      state.box_dim[d] = tm.loaded_box_dim(d);
-      state.element_stride[d] = tm.traversal_stride(d);
-      state.global_dim[d] = tm.fields.globalDim[d];
-      state.start_coords[d] = start_coords[d];
-    }
-
-    // Byte step between consecutive loaded elements: dimension 0 is
-    // contiguous elements (strided only under an interleaved layout),
-    // higher dimensions step by traversal stride * global stride.
-    state.global_strides[0] =
-        static_cast<uint64_t>(state.elem_size) * state.element_stride[0];
-    for (uint32_t d = 1; d < state.num_dims; d++) {
-      state.global_strides[d] =
-          tm.fields.globalStrides[d - 1] * state.element_stride[d];
-    }
-
-    // Initialize tile coordinates to (0,0,...,0)
-    for (int i = 0; i < 5; i++) {
-      state.tile_coords[i] = 0;
-    }
-
-    // Calculate initial row address using signed coordinates.  OOB requests
-    // may precede the tensor base when OOB L2 traffic is enabled.
-    int64_t byte_offset = 0;
-    for (uint32_t d = 0; d < state.num_dims; d++) {
-      const uint64_t unscaled_stride =
-          d == 0 ? state.elem_size : tm.fields.globalStrides[d - 1];
-      byte_offset += static_cast<int64_t>(start_coords[d]) *
-                     static_cast<int64_t>(unscaled_stride);
-    }
-    if (byte_offset < 0) {
-      state.curr_row_addr =
-          tm.fields.globalAddress - static_cast<uint64_t>(-byte_offset);
-    } else {
-      state.curr_row_addr =
-          tm.fields.globalAddress + static_cast<uint64_t>(byte_offset);
-    }
-
-    state.row_bytes = state.box_dim[0] * state.elem_size;
-    state.offset_in_row = 0;
-    state.done = false;
-
+    flash_gpgpu_sim::tma_plan plan;
     if (gather_scatter4) {
-      // coords = {col, row0..row3}; the descriptor box is one row.
-      state.gather_scatter4 = true;
-      state.num_dims = 2;
-      state.box_dim[1] = 4;
-      for (int i = 0; i < 4; ++i)
-        state.gather_rows[i] = start_coords[1 + i];
-      state.global_dim[1] = tm.fields.globalDim[1];
-      state.global_strides[1] = tm.fields.globalStrides[0];
-      const int64_t col_offset =
-          static_cast<int64_t>(start_coords[0]) * state.elem_size;
-      state.gather_base_addr =
-          col_offset < 0
-              ? tm.fields.globalAddress - static_cast<uint64_t>(-col_offset)
-              : tm.fields.globalAddress + static_cast<uint64_t>(col_offset);
-      const int64_t row_offset = static_cast<int64_t>(state.gather_rows[0]) *
-                                 static_cast<int64_t>(state.global_strides[1]);
-      state.curr_row_addr =
-          row_offset < 0
-              ? state.gather_base_addr - static_cast<uint64_t>(-row_offset)
-              : state.gather_base_addr + static_cast<uint64_t>(row_offset);
-      state.row_is_oob =
-          state.gather_rows[0] < 0 ||
-          static_cast<uint32_t>(state.gather_rows[0]) >= state.global_dim[1];
-    }
-
-    // Precompute the dim0 intersection with the tensor in loaded-element
-    // space: loaded index i touches coordinate start + i * stride, so the
-    // valid loaded indices form one contiguous interval.  Both boundaries
-    // are tile-relative so a negative start coordinate produces leading
-    // fill bytes followed by valid data.
-    const int64_t stride0 = state.element_stride[0];
-    const int64_t loaded = state.box_dim[0];
-    // First i with start + i*stride >= 0; first i with coord >= global.
-    auto first_index_at_least = [&](int64_t target) {
-      int64_t num = target - start_coords[0];
-      int64_t idx = num <= 0 ? num / stride0 : (num + stride0 - 1) / stride0;
-      return std::max<int64_t>(0, std::min<int64_t>(idx, loaded));
-    };
-    const int64_t valid_start = first_index_at_least(0);
-    const int64_t valid_end = first_index_at_least(state.global_dim[0]);
-    if (valid_start < valid_end) {
-      state.valid_row_start_bytes =
-          static_cast<uint32_t>(valid_start) * state.elem_size;
-      state.valid_row_end_bytes =
-          static_cast<uint32_t>(valid_end) * state.elem_size;
-    } else {
-      state.valid_row_start_bytes = state.row_bytes;
-      state.valid_row_end_bytes = state.row_bytes;
-    }
-
-    // Precompute higher-dim OOB for first row (tile_coords all zero)
-    state.row_is_oob = false;
-    for (uint32_t d = 1; d < state.num_dims; d++) {
-      if (start_coords[d] < 0 ||
-          static_cast<uint32_t>(start_coords[d]) >= state.global_dim[d]) {
-        state.row_is_oob = true;
-        break;
+      // tile::gather4/scatter4 (#121): coords = {col, row0..row3}, the
+      // descriptor box is one row; stack the four row plans so the AGU
+      // segment accounting matches the functional transfer exactly.
+      const uint32_t row_bytes = tm.get_tile_size_bytes();
+      for (int i = 0; i < 4; ++i) {
+        int32_t row_coords[5] = {start_coords[0], start_coords[1 + i], 0, 0,
+                                 0};
+        flash_gpgpu_sim::tma_plan row_plan =
+            flash_gpgpu_sim::make_tma_tile_plan(tm, row_coords);
+        for (auto &segment : row_plan.segments) {
+          segment.smem_offset += uint64_t{static_cast<uint64_t>(i)} *
+                                 row_bytes;
+          plan.segments.push_back(segment);
+        }
       }
+    } else {
+      plan = flash_gpgpu_sim::make_tma_plan(tm, start_coords, mode,
+                                            im2col_info);
     }
+    if (!plan.error.empty()) {
+      fprintf(stderr, "TMA ERROR: %s\n", plan.error.c_str());
+      abort();
+    }
+    state.segments = std::move(plan.segments);
+    state.done = state.segments.empty();
   }
 
   void init_linear(tma_agu_state_t &state, uint64_t start_addr,
                    uint32_t total_bytes) {
-    state = tma_agu_state_t(); // Reset to defaults
+    state = tma_agu_state_t();
     state.is_tensor = false;
     state.linear_addr = start_addr;
     state.linear_remaining = total_bytes;
     state.done = (total_bytes == 0);
   }
 
-  void init_im2col(tma_agu_state_t &state, const tensormap_descriptor_t &tm,
-                   const int32_t coords[5],
-                   flash_gpgpu_sim::tma_im2col_mode mode,
-                   const int32_t info[3]) {
-    state = tma_agu_state_t();
-    state.is_tensor = true;
-    state.is_im2col = true;
-    const auto plan =
-        flash_gpgpu_sim::make_tma_im2col_plan(tm, coords, mode, info);
-    if (!plan.error.empty()) {
-      fprintf(stderr, "TMA ERROR: %s\n", plan.error.c_str());
-      abort();
-    }
-    for (const auto &segment : plan.segments) {
-      // The .im2col_no_offs::w store stops at the first OOB pixel; later
-      // pixels generate no traffic.
-      if (mode == flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffsW &&
-          !segment.valid)
-        break;
-      // OOB pixels still occupy a fill transaction of one row, matching
-      // the tile AGU's fill requests; the address is never dereferenced
-      // for fill requests.
-      state.im2col_segments.emplace_back(
-          segment.valid ? segment.global_addr : tm.fields.globalAddress,
-          segment.size, !segment.valid);
-    }
-    state.done = state.im2col_segments.empty();
-  }
-
-  /**
-   * Generate next memory request using AGU
-   *
-   * For tensor mode:
-   *   - Traverses tile in row-major order
-   *   - Skips OOB coordinates (zero-padding)
-   *   - Breaks rows into configured request-granularity chunks
-   *
-   * For linear mode:
-   *   - Simple sequential address generation
-   *   - Aligns to configured request-granularity boundaries
-   */
+  // Generate the next memory request.  Tensor mode walks the shared
+  // segment plan (valid global bytes first, then OOB/padding fill, so
+  // requests never mix the two); linear mode is a sequential range.
+  // Requests are capped at the configured granularity and at the
+  // granularity boundary of the current address.
   bool gen_next_req(tma_agu_state_t &state, uint64_t &out_addr,
                     uint32_t &out_size, uint32_t request_granularity) {
     if (state.done)
       return false;
-
     if (!state.is_tensor) {
-      // Linear mode: simple sequential address generation
       if (state.linear_remaining == 0) {
         state.done = true;
         return false;
       }
-
-      state.is_fill_request = false; // Linear mode never fills
+      state.is_fill_request = false;
       out_addr = state.linear_addr;
       uint32_t to_boundary =
           request_granularity - (state.linear_addr % request_granularity);
       out_size =
           std::min({request_granularity, state.linear_remaining, to_boundary});
-
       state.linear_addr += out_size;
       state.linear_remaining -= out_size;
-
-      if (state.linear_remaining == 0) {
+      if (state.linear_remaining == 0)
         state.done = true;
-      }
-
-    } else if (state.is_im2col) {
-      const auto &[segment_addr, segment_size, segment_fill] =
-          state.im2col_segments[state.im2col_segment_index];
-      state.is_fill_request = segment_fill;
-      out_addr = segment_addr + state.im2col_segment_offset;
-      const uint32_t segment_remaining =
-          segment_size - state.im2col_segment_offset;
-      uint32_t to_boundary =
-          request_granularity - (out_addr % request_granularity);
-      out_size =
-          std::min({request_granularity, segment_remaining, to_boundary});
-      state.im2col_segment_offset += out_size;
-      if (state.im2col_segment_offset >= segment_size) {
-        state.im2col_segment_offset = 0;
-        if (++state.im2col_segment_index >= state.im2col_segments.size())
-          state.done = true;
-      }
-    } else {
-      // Tensor mode: odometer-style multi-dimensional traversal
-      // OOB check using cached state (no per-sector dimension traversal)
-      if (state.row_is_oob) {
-        state.is_fill_request = true; // Higher-dim OOB: entire row is fill
-      } else {
-        state.is_fill_request =
-            state.offset_in_row < state.valid_row_start_bytes ||
-            state.offset_in_row >= state.valid_row_end_bytes;
-      }
-
-      // Calculate address.  With a strided dimension 0 (interleaved
-      // layout) loaded elements are spaced by the traversal stride in
-      // global memory, so map the loaded-byte offset through it and cap
-      // the request at the current element.
-      uint32_t element_remaining = state.row_bytes - state.offset_in_row;
-      if (state.element_stride[0] == 1) {
-        out_addr = state.curr_row_addr + state.offset_in_row;
-      } else {
-        const uint32_t index = state.offset_in_row / state.elem_size;
-        const uint32_t within = state.offset_in_row % state.elem_size;
-        out_addr = state.curr_row_addr +
-                   static_cast<uint64_t>(index) * state.global_strides[0] +
-                   within;
-        element_remaining = state.elem_size - within;
-      }
-
-      // Never mix fill and valid bytes in one request.
-      uint32_t row_remaining =
-          std::min(state.row_bytes - state.offset_in_row, element_remaining);
-      if (!state.row_is_oob) {
-        if (state.offset_in_row < state.valid_row_start_bytes) {
-          row_remaining = std::min(row_remaining, state.valid_row_start_bytes -
-                                                      state.offset_in_row);
-        } else if (state.offset_in_row < state.valid_row_end_bytes) {
-          row_remaining = std::min(row_remaining, state.valid_row_end_bytes -
-                                                      state.offset_in_row);
-        }
-      }
-      uint32_t to_boundary =
-          request_granularity - (out_addr % request_granularity);
-      out_size = std::min({request_granularity, row_remaining, to_boundary});
-
-      // Advance position within row
-      state.offset_in_row += out_size;
-
-      // If row complete, advance to next row (odometer increment)
-      if (state.offset_in_row >= state.row_bytes) {
-        advance_to_next_row(state);
-      }
+      return true;
     }
 
+    const auto &segment = state.segments[state.segment_index];
+    const uint32_t offset = state.segment_offset;
+    // Phase boundary: valid global bytes first, then padding fill.
+    const bool in_global_phase = segment.valid && offset < segment.global_size;
+    state.is_fill_request = !in_global_phase;
+    const uint32_t phase_end =
+        in_global_phase ? segment.global_size : segment.smem_size;
+    out_addr = segment.global_addr + offset;
+    uint32_t remaining = phase_end - offset;
+    uint32_t to_boundary =
+        request_granularity -
+        static_cast<uint32_t>(out_addr % request_granularity);
+    out_size = std::min({request_granularity, remaining, to_boundary});
+    state.segment_offset += out_size;
+    if (state.segment_offset >= segment.smem_size) {
+      state.segment_offset = 0;
+      if (++state.segment_index >= state.segments.size())
+        state.done = true;
+    }
     return true;
-  }
-
-private:
-  // Advance to next row using odometer-style increment of higher dimensions.
-  // Updates row_is_oob cache after advancing.
-  void advance_to_next_row(tma_agu_state_t &state) {
-    state.offset_in_row = 0;
-
-    if (state.gather_scatter4) {
-      state.tile_coords[1]++;
-      if (state.tile_coords[1] >= 4) {
-        state.done = true;
-        return;
-      }
-      const int32_t row = state.gather_rows[state.tile_coords[1]];
-      const int64_t row_offset = static_cast<int64_t>(row) *
-                                 static_cast<int64_t>(state.global_strides[1]);
-      state.curr_row_addr =
-          row_offset < 0
-              ? state.gather_base_addr - static_cast<uint64_t>(-row_offset)
-              : state.gather_base_addr + static_cast<uint64_t>(row_offset);
-      state.row_is_oob =
-          row < 0 || static_cast<uint32_t>(row) >= state.global_dim[1];
-      return;
-    }
-
-    // Increment coordinates starting from dimension 1 (dimension 0 is row)
-    bool carried_all = true;
-    for (uint32_t d = 1; d < state.num_dims; d++) {
-      state.tile_coords[d]++;
-      state.curr_row_addr += state.global_strides[d];
-
-      if (state.tile_coords[d] < state.box_dim[d]) {
-        carried_all = false;
-        break; // No carry - done advancing
-      }
-
-      // Carry to next dimension: reset this dimension
-      state.curr_row_addr -= state.box_dim[d] * state.global_strides[d];
-      state.tile_coords[d] = 0;
-    }
-
-    if (carried_all) {
-      state.done = true;
-      return;
-    }
-
-    // Recompute higher-dim OOB for new row (once per row, not per sector)
-    state.row_is_oob = false;
-    for (uint32_t d = 1; d < state.num_dims; d++) {
-      const int64_t coord =
-          static_cast<int64_t>(state.start_coords[d]) +
-          static_cast<int64_t>(state.tile_coords[d]) *
-              state.element_stride[d];
-      if (coord < 0 || coord >= state.global_dim[d]) {
-        state.row_is_oob = true;
-        break;
-      }
-    }
   }
 };
 //=============================================================================
@@ -1661,26 +1406,11 @@ public:
             fflush(stdout);
             exit(1);
           }
-          if (tma_static_info.load_mode ==
-              inst_t::tma_static_info_t::TMA_LOAD_TILE) {
-            m_agu.init_tensor(tx.agu_state, tensormap, tma_dyn_info.coords,
-                              tma_dyn_info.tile_gather_scatter4);
-          } else {
-            using load_mode_t = inst_t::tma_static_info_t::load_mode_t;
-            const auto mode =
-                tma_static_info.load_mode == load_mode_t::TMA_LOAD_IM2COL
-                    ? flash_gpgpu_sim::tma_im2col_mode::kIm2col
-                : tma_static_info.load_mode == load_mode_t::TMA_LOAD_IM2COL_W
-                    ? flash_gpgpu_sim::tma_im2col_mode::kIm2colW
-                : tma_static_info.load_mode == load_mode_t::TMA_LOAD_IM2COL_W128
-                    ? flash_gpgpu_sim::tma_im2col_mode::kIm2colW128
-                : tma_static_info.load_mode ==
-                        load_mode_t::TMA_LOAD_IM2COL_NO_OFFS
-                    ? flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffs
-                    : flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffsW;
-            m_agu.init_im2col(tx.agu_state, tensormap, tma_dyn_info.coords,
-                              mode, tma_dyn_info.im2col_info);
-          }
+          m_agu.init_tensor(tx.agu_state, tensormap, tma_dyn_info.coords,
+                            static_cast<flash_gpgpu_sim::tma_load_mode>(
+                                tma_static_info.load_mode),
+                            tma_dyn_info.im2col_info,
+                            tma_dyn_info.tile_gather_scatter4);
 
         } else {
           // For linear mode, AGU generates global memory addresses
@@ -2603,177 +2333,6 @@ bool tma_unit_t::has_pending_for_cta(unsigned cta_id) const {
 // Functional Simulation: Helper Functions
 //=============================================================================
 
-struct tma_request_t {
-  uint64_t global_addr;
-  uint64_t tile_offset;
-  uint32_t size;
-  // False for an out-of-bounds im2col pixel: loads fill it, stores skip
-  // it.  Tile requests are always valid (OOB tile parts are pre-filled
-  // and simply absent from the request list).
-  bool valid = true;
-};
-
-static void compute_tile_strides(const tensormap_descriptor_t &tensormap,
-                                 uint64_t tile_strides[5]) {
-  uint32_t elem_size = tensormap.get_element_size();
-  uint32_t num_dims = tensormap.num_dims();
-
-  tile_strides[0] = elem_size;
-  for (uint32_t d = 1; d < num_dims; d++) {
-    tile_strides[d] = tile_strides[d - 1] * tensormap.loaded_box_dim(d - 1);
-  }
-}
-
-// Apply the TMA swizzle transformation to a shared-memory tile offset.
-// The permutation (including the 96-byte mode, the 128-byte atomicity
-// sub-modes and the destination base phase) lives in tma_layout.h.
-static uint64_t apply_tma_swizzle(uint64_t linear_offset,
-                                  uint32_t smem_base_addr,
-                                  uint32_t swizzle_mode) {
-  return flash_gpgpu_sim::tma_swizzled_offset(linear_offset, smem_base_addr,
-                                              swizzle_mode);
-}
-
-// Generate 128B-aligned memory fetch requests
-// Splits a contiguous memory range into cache-line-aligned requests
-static void gen_aligned_req(uint64_t start_addr, uint64_t start_tile_offset,
-                            uint32_t total_bytes,
-                            std::vector<tma_request_t> &requests) {
-  if (total_bytes == 0)
-    return;
-
-  constexpr uint32_t CACHE_LINE_SIZE = 128;
-  uint64_t current_addr = start_addr;
-  uint64_t current_tile_offset = start_tile_offset;
-  uint32_t remaining_bytes = total_bytes;
-
-  while (remaining_bytes > 0) {
-    // Calculate bytes to next cache line boundary
-    uint64_t next_boundary =
-        (current_addr + CACHE_LINE_SIZE) & ~(CACHE_LINE_SIZE - 1);
-    uint32_t bytes_to_boundary =
-        static_cast<uint32_t>(next_boundary - current_addr);
-
-    // Determine request size: min(remaining, bytes_to_boundary,
-    // CACHE_LINE_SIZE)
-    uint32_t request_size =
-        std::min({remaining_bytes, bytes_to_boundary, CACHE_LINE_SIZE});
-
-    requests.push_back({current_addr, current_tile_offset, request_size});
-
-    current_addr += request_size;
-    current_tile_offset += request_size;
-    remaining_bytes -= request_size;
-  }
-}
-
-// Recursive helper to traverse tensor dimensions and generate memory requests
-// dim: current dimension being processed (Rank-1 down to 0)
-// current_coords: accumulated coordinates from higher dimensions
-// base_addr: current physical address
-// tensormap: tensor descriptor
-// requests: output vector of (address, size) pairs
-static void traverse_tensor_dim(int dim, const int32_t current_coords[5],
-                                uint64_t base_addr,
-                                const tensormap_descriptor_t &tensormap,
-                                const uint64_t tile_strides[5],
-                                uint64_t tile_offset,
-                                std::vector<tma_request_t> &requests) {
-  uint32_t elem_size = tensormap.get_element_size();
-
-  if (dim == 0) {
-    // Base case: innermost dimension.  Loaded index i touches coordinate
-    // start + i * traversal_stride; the stride exceeds 1 only for an
-    // interleaved layout, where loaded elements are spaced in global
-    // memory and compacted in the tile.
-    const int64_t start_x = current_coords[0];
-    const uint32_t loaded_width = tensormap.loaded_box_dim(0);
-    const uint32_t stride_x = tensormap.traversal_stride(0);
-    const int64_t global_width = tensormap.fields.globalDim[0];
-
-    if (stride_x == 1) {
-      // Contiguous row: intersect [start_x, start_x + loaded) with
-      // [0, global_width) and fetch the valid span.
-      int64_t valid_start = std::max<int64_t>(start_x, 0);
-      int64_t valid_end =
-          std::min<int64_t>(start_x + loaded_width, global_width);
-      if (valid_start >= valid_end)
-        return;
-      uint64_t phys_start_addr =
-          base_addr + static_cast<uint64_t>(valid_start) * elem_size;
-      uint64_t valid_tile_offset =
-          tile_offset +
-          static_cast<uint64_t>(valid_start - start_x) * elem_size;
-      uint32_t valid_bytes =
-          static_cast<uint32_t>(valid_end - valid_start) * elem_size;
-      gen_aligned_req(phys_start_addr, valid_tile_offset, valid_bytes,
-                      requests);
-      return;
-    }
-
-    for (uint32_t i = 0; i < loaded_width; i++) {
-      const int64_t coord = start_x + static_cast<int64_t>(i) * stride_x;
-      if (coord < 0 || coord >= global_width)
-        continue; // OOB element: tile slot keeps the fill pattern
-      requests.push_back(
-          {base_addr + static_cast<uint64_t>(coord) * elem_size,
-           tile_offset + static_cast<uint64_t>(i) * elem_size, elem_size});
-    }
-
-  } else {
-    // Recursive case: traverse higher dimensions by loaded index,
-    // stepping the tensor coordinate by the traversal stride.
-    uint32_t box_extent = tensormap.loaded_box_dim(dim);
-    uint32_t global_extent = tensormap.fields.globalDim[dim];
-    uint32_t traversal = tensormap.traversal_stride(dim);
-    uint64_t stride = tensormap.fields.globalStrides[dim - 1];
-
-    for (uint32_t i = 0; i < box_extent; i++) {
-      int64_t current_coord = static_cast<int64_t>(current_coords[dim]) +
-                              static_cast<int64_t>(i) * traversal;
-
-      // OOB check: skip if outside valid tensor range
-      if (current_coord < 0 || current_coord >= global_extent) {
-        continue; // Skip this branch (zero-padding)
-      }
-
-      // Calculate address offset for this coordinate
-      uint64_t next_addr =
-          base_addr + static_cast<uint64_t>(current_coord) * stride;
-      uint64_t next_tile_offset = tile_offset + i * tile_strides[dim];
-
-      // Recurse to next lower dimension
-      traverse_tensor_dim(dim - 1, current_coords, next_addr, tensormap,
-                          tile_strides, next_tile_offset, requests);
-    }
-  }
-}
-
-// Generate TMA memory fetch requests for a tensor tile
-// start_coords: starting coordinate for each dimension (e.g., {x, y, z, w, v})
-// Returns: vector of (physical_address, size_in_bytes) pairs
-static std::vector<tma_request_t>
-generate_tma_requests(const tensormap_descriptor_t &tensormap,
-                      const int32_t start_coords[5]) {
-  std::vector<tma_request_t> requests;
-
-  if (!tensormap.is_valid() || tensormap.fields.tensorRank > 4) {
-    return requests; // Empty result for invalid tensormap
-  }
-
-  // Start recursive traversal from highest dimension (0-based index)
-  int highest_dim = static_cast<int>(tensormap.num_dims()) -
-                    1; // highest dimension index (0-based)
-  uint64_t base_addr = tensormap.fields.globalAddress;
-  uint64_t tile_strides[5] = {};
-  compute_tile_strides(tensormap, tile_strides);
-
-  traverse_tensor_dim(highest_dim, start_coords, base_addr, tensormap,
-                      tile_strides, 0, requests);
-
-  return requests;
-}
-
 //=============================================================================
 // Functional Simulation: OOB Fill Pattern Table
 //=============================================================================
@@ -2871,214 +2430,142 @@ static tma_oob_fill_table_t g_oob_fill_table;
 // im2col pixels: loads leave the pre-fill in place, stores skip them, and
 // stop_on_invalid (the .im2col_no_offs::w store) ends the transfer there.
 // is_load=true: global -> shared, is_load=false: shared -> global
-static void do_tma_transfer_requests(
+//
+// The transfer runs through a logical (unswizzled) tile buffer built
+// from the shared segment plan: loads fill OOB segments with the
+// descriptor's fill pattern, expand padded sub-byte groups, then
+// permute the whole tile into shared memory; stores unpermute first,
+// then write valid segments (packing .b6p2x16 groups).  Permuting
+// the whole tile keeps every swizzle mode -- including 96-byte and
+// the atomicity sub-modes -- on one code path.
+// Segment-plan core, shared by the ordinary transfer below and by
+// gather4/scatter4 (whose plan stacks four row plans into one tile, so
+// the swizzle permutation sees the whole stacked image).
+static void do_tma_transfer_plan(
     const tensormap_descriptor_t &tensormap, const int32_t coords[5],
-    const std::vector<tma_request_t> &memory_requests,
-    uint32_t total_size_bytes, uint32_t row_bytes, memory_space *shared_mem,
+    const flash_gpgpu_sim::tma_plan &plan, memory_space *shared_mem,
     memory_space *global_mem, uint32_t smem_addr, ptx_thread_info *thread,
     const ptx_instruction *pI, bool is_load,
-    tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE,
-    bool stop_on_invalid = false, uint64_t tile_offset_base = 0,
-    bool tile_descriptor = true) {
-  // row_bytes is retained for the request-list callers; the swizzle
-  // permutation itself is defined on 128-byte shared-memory lines
-  // (tma_layout.h), not on the tile row extent.
-  (void)row_bytes;
-  // Tile descriptors are checked against the legality table; im2col
-  // descriptors repurpose the boxDim slots and are validated by
-  // make_tma_im2col_plan instead (see validate_tensormap).
-  if (tile_descriptor) {
-    if (const char *reason = tensormap.validate()) {
-      printf("TMA ERROR: invalid tensormap: %s\n", reason);
-      tensormap.print();
-      abort();
+    tma_reduction_op_t reduction_op) {
+  using namespace flash_gpgpu_sim;
+  const uint32_t tile_size = static_cast<uint32_t>(plan.size_bytes);
+  const uint32_t swizzle_mode = tensormap.fields.swizzle;
+  const uint32_t dtype = tensormap.fields.tensorDataType;
+  std::vector<uint8_t> logical(tile_size, 0);
+
+  auto permute = [&](const uint8_t *src, uint8_t *dst) {
+    if (swizzle_mode == TMA_SWIZZLE_NONE) {
+      std::memcpy(dst, src, tile_size);
+      return;
     }
-  }
-  if (is_load &&
-      tensormap.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B) {
-    // PTX restricts the 8-byte-flip sub-mode to the store direction.
-    printf("TMA ERROR: 128B swizzle with 32B atomicity and 8B flip is "
-           "only legal for shared -> global stores\n");
-    abort();
-  }
-  // For load operations, pre-fill the entire destination in shared memory
-  // with the OOB fill value; valid requests overwrite their part.
-  if (is_load) {
-    uint32_t tile_size_bytes = total_size_bytes;
-    const unsigned char *fill_pattern = g_oob_fill_table.get_pattern(
-        tensormap.fields.oobFill, tensormap.fields.tensorDataType);
-
-    constexpr uint32_t CHUNK_SIZE = tma_oob_fill_table_t::CHUNK_SIZE;
-    uint32_t offset = 0;
-    while (offset < tile_size_bytes) {
-      uint32_t chunk_size = std::min(tile_size_bytes - offset, CHUNK_SIZE);
-      shared_mem->write(smem_addr + offset, chunk_size, fill_pattern, thread,
-                        pI);
-      offset += chunk_size;
+    // 8-byte pieces: the flip sub-mode swaps chunk halves, every
+    // other mode keeps 16-byte chunks intact.
+    for (uint32_t offset = 0; offset < tile_size; offset += 8) {
+      const uint32_t bytes = std::min(8u, tile_size - offset);
+      const uint64_t swizzled =
+          tma_swizzled_offset(offset, smem_addr, swizzle_mode);
+      if (swizzled + bytes > tile_size) {
+        fprintf(stderr, "TMA ERROR: swizzle escapes the shared tile\n");
+        abort();
+      }
+      std::memcpy(dst + swizzled, src + offset, bytes);
     }
-  }
-
-  uint32_t swizzle_mode = tensormap.fields.swizzle;
-
-  // Swizzle pieces must not cross a permutation boundary: 16 bytes, or
-  // 8 bytes for the flip sub-mode.  Tile offsets are not necessarily
-  // boundary-aligned (interleaved/strided rows, partial OOB spans).
-  // tile_offset_base (gather4/scatter4 row stacking) is part of the
-  // logical offset, and smem_addr already includes it, so the
-  // permutation's destination base phase is taken from
-  // smem_addr - tile_offset_base; passing smem_addr would count the
-  // row offset twice (phase and logical_offset >> 7).
-  const uint32_t swizzle_granularity =
-      swizzle_mode == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B ? 8 : 16;
-  auto swizzle_piece_size = [&](uint64_t logical_offset,
-                                uint32_t remaining) {
-    uint32_t to_boundary = swizzle_granularity -
-                           static_cast<uint32_t>(logical_offset %
-                                                 swizzle_granularity);
-    return std::min(to_boundary, remaining);
   };
-  constexpr uint32_t LOCAL_BUF_SIZE = 128;
-  alignas(16) unsigned char local_data_buf[LOCAL_BUF_SIZE];
 
-  for (const auto &req : memory_requests) {
-    if (!req.valid) {
-      if (stop_on_invalid)
-        break;
+  if (is_load) {
+    const unsigned char *fill_pattern = g_oob_fill_table.get_pattern(
+        tensormap.fields.oobFill, dtype);
+    for (uint32_t offset = 0; offset < tile_size;) {
+      const uint32_t chunk = std::min(
+          tile_size - offset, tma_oob_fill_table_t::CHUNK_SIZE);
+      std::memcpy(logical.data() + offset, fill_pattern, chunk);
+      offset += chunk;
+    }
+    for (const auto &segment : plan.segments) {
+      if (!segment.valid)
+        continue;
+      std::vector<uint8_t> data(segment.global_size);
+      global_mem->read(segment.global_addr, segment.global_size, data.data());
+      if (tensormap.is_subbyte()) {
+        // Segments are single 16-lane groups for sub-byte types.
+        tma_subbyte_expand_group(dtype, data.data(),
+                                 logical.data() + segment.smem_offset);
+      } else {
+        std::memcpy(logical.data() + segment.smem_offset, data.data(),
+                    segment.smem_size);
+      }
+    }
+    std::vector<uint8_t> shared_tile(tile_size);
+    permute(logical.data(), shared_tile.data());
+    shared_mem->write(smem_addr, tile_size, shared_tile.data(), thread, pI);
+    GPPRINTF_THREAD_CORE(TMA, thread,
+                         "coord[%d,%d,%d,%d,%d] swizzle_mode %u -> "
+                         "smem=0x%x size=%u\n",
+                         coords[0], coords[1], coords[2], coords[3], coords[4],
+                         swizzle_mode, smem_addr, tile_size);
+    return;
+  }
+
+  std::vector<uint8_t> shared_tile(tile_size);
+  shared_mem->read(smem_addr, tile_size, shared_tile.data());
+  permute(shared_tile.data(), logical.data());
+  for (const auto &segment : plan.segments) {
+    if (!segment.valid)
       continue;
-    }
-    uint64_t global_req_addr = req.global_addr;
-    uint32_t req_size = req.size;
-    uint64_t tile_offset = req.tile_offset;
-
-    unsigned char *data_buffer = (req_size <= LOCAL_BUF_SIZE)
-                                     ? local_data_buf
-                                     : new unsigned char[req_size];
-
-    if (is_load) {
-      // Load: global -> shared
-      global_mem->read(global_req_addr, req_size, data_buffer);
-
-      GPPRINTF_THREAD_CORE(
-          TMA, thread,
-          "coord[%d,%d,%d,%d,%d] "
-          "swizzle_mode %u "
-          "gmem=0x%llx -> "
-          "smem=0x%x, space=%p, size=%u, tile_offset=0x%llx, "
-          "data[0..3]=0x%02x%02x%02x%02x fp32 %.3f\n",
-          coords[0], coords[1], coords[2], coords[3], coords[4], swizzle_mode,
-          (unsigned long long)global_req_addr, (unsigned)smem_addr, shared_mem,
-          req_size, (unsigned long long)tile_offset,
-          req_size > 0 ? data_buffer[0] : 0, req_size > 1 ? data_buffer[1] : 0,
-          req_size > 2 ? data_buffer[2] : 0, req_size > 3 ? data_buffer[3] : 0,
-          *reinterpret_cast<float *>(data_buffer));
-
-      if (swizzle_mode != TMA_SWIZZLE_NONE) {
-        for (uint32_t sub_offset = 0; sub_offset < req_size;) {
-          uint64_t logical_offset = tile_offset_base + tile_offset + sub_offset;
-          uint32_t sub_size =
-              swizzle_piece_size(logical_offset, req_size - sub_offset);
-          uint64_t swizzled_offset =
-              apply_tma_swizzle(
-                  logical_offset,
-                  smem_addr - static_cast<uint32_t>(tile_offset_base),
-                  swizzle_mode) -
-              tile_offset_base;
-
-          shared_mem->write(smem_addr + swizzled_offset, sub_size,
-                            data_buffer + sub_offset, thread, pI);
-          sub_offset += sub_size;
-        }
-      } else {
-        // No swizzle - write contiguously
-        shared_mem->write(smem_addr + tile_offset, req_size, data_buffer,
-                          thread, pI);
-      }
-
+    std::vector<uint8_t> data(segment.global_size);
+    if (tensormap.is_subbyte()) {
+      tma_subbyte_pack_group(dtype, logical.data() + segment.smem_offset,
+                             data.data());
     } else {
-      // Store: shared -> global (reverse swizzle)
-      if (swizzle_mode != TMA_SWIZZLE_NONE) {
-        for (uint32_t sub_offset = 0; sub_offset < req_size;) {
-          uint64_t logical_offset = tile_offset_base + tile_offset + sub_offset;
-          uint32_t sub_size =
-              swizzle_piece_size(logical_offset, req_size - sub_offset);
-          uint64_t swizzled_offset =
-              apply_tma_swizzle(
-                  logical_offset,
-                  smem_addr - static_cast<uint32_t>(tile_offset_base),
-                  swizzle_mode) -
-              tile_offset_base;
-
-          shared_mem->read(smem_addr + swizzled_offset, sub_size,
-                           data_buffer + sub_offset);
-          sub_offset += sub_size;
-        }
-      } else {
-        // No swizzle - read contiguously
-        shared_mem->read(smem_addr + tile_offset, req_size, data_buffer);
-      }
-
-      if (reduction_op == tma_reduction_op_t::NONE) {
-        global_mem->write(global_req_addr, req_size, data_buffer, thread, pI);
-      } else {
-        const uint32_t element_size = tensormap.get_element_size();
-        if (req_size % element_size != 0) {
-          printf("TMA ERROR: tensor reduction request size %u is not a "
-                 "multiple of element size %u\n",
-                 req_size, element_size);
-          abort();
-        }
-        std::vector<uint8_t> destination(req_size);
-        global_mem->read(global_req_addr, req_size, destination.data());
-        apply_tma_tensor_reduction(reduction_op,
-                                   tensormap.fields.tensorDataType,
-                                   destination.data(), data_buffer, req_size);
-        global_mem->write(global_req_addr, req_size, destination.data(), thread,
-                          pI);
-      }
+      std::memcpy(data.data(), logical.data() + segment.smem_offset,
+                  segment.global_size);
     }
-
-    if (req_size > LOCAL_BUF_SIZE)
-      delete[] data_buffer;
+    if (reduction_op == tma_reduction_op_t::NONE) {
+      global_mem->write(segment.global_addr, segment.global_size, data.data(),
+                        thread, pI);
+    } else {
+      const uint32_t element_size = tensormap.get_element_size();
+      if (segment.global_size % element_size != 0) {
+        fprintf(stderr,
+                "TMA ERROR: tensor reduction segment size %u is not a "
+                "multiple of element size %u\n",
+                segment.global_size, element_size);
+        abort();
+      }
+      std::vector<uint8_t> destination(segment.global_size);
+      global_mem->read(segment.global_addr, segment.global_size,
+                       destination.data());
+      apply_tma_tensor_reduction(reduction_op, dtype, destination.data(),
+                                 data.data(), segment.global_size);
+      global_mem->write(segment.global_addr, segment.global_size,
+                        destination.data(), thread, pI);
+    }
   }
 }
 
-// Tile-mode transfer: box traversal requests over the whole tile.
 static void do_tma_transfer(
     const tensormap_descriptor_t &tensormap, const int32_t coords[5],
+    flash_gpgpu_sim::tma_load_mode mode, const int32_t im2col_info[3],
     memory_space *shared_mem, memory_space *global_mem, uint32_t smem_addr,
     ptx_thread_info *thread, const ptx_instruction *pI, bool is_load,
-    tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE,
-    uint64_t tile_offset_base = 0) {
-  do_tma_transfer_requests(
-      tensormap, coords, generate_tma_requests(tensormap, coords),
-      tensormap.get_tile_size_bytes(),
-      tensormap.fields.boxDim[0] * tensormap.get_element_size(), shared_mem,
-      global_mem, smem_addr, thread, pI, is_load, reduction_op,
-      /*stop_on_invalid=*/false, tile_offset_base);
-}
-
-// Im2col-family transfer: one request per enumerated pixel.
-static void do_tma_im2col_transfer(
-    const tensormap_descriptor_t &tensormap, const int32_t coords[5],
-    flash_gpgpu_sim::tma_im2col_mode mode, const int32_t info[3],
-    memory_space *shared_mem, memory_space *global_mem, uint32_t smem_addr,
-    ptx_thread_info *thread, const ptx_instruction *pI, bool is_load) {
-  const auto plan =
-      flash_gpgpu_sim::make_tma_im2col_plan(tensormap, coords, mode, info);
-  if (!plan.error.empty())
-    flash_gpgpu_sim::reject_unsupported_tma(plan.error.c_str(), pI);
-  std::vector<tma_request_t> requests;
-  requests.reserve(plan.segments.size());
-  for (const auto &segment : plan.segments) {
-    requests.push_back({segment.global_addr, segment.smem_offset, segment.size,
-                        segment.valid});
+    tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE) {
+  using namespace flash_gpgpu_sim;
+  const std::string error = tma_validate_descriptor(
+      tensormap, mode, is_load, reduction_op != tma_reduction_op_t::NONE,
+      coords);
+  if (!error.empty()) {
+    fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
+    pI->print_insn(stderr);
+    abort();
   }
-  do_tma_transfer_requests(
-      tensormap, coords, requests, static_cast<uint32_t>(plan.size_bytes),
-      plan.row_bytes, shared_mem, global_mem, smem_addr, thread, pI, is_load,
-      tma_reduction_op_t::NONE,
-      !is_load && mode == flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffsW,
-      /*tile_offset_base=*/0, /*tile_descriptor=*/false);
+  tma_plan plan = make_tma_plan(tensormap, coords, mode, im2col_info);
+  if (!plan.error.empty()) {
+    fprintf(stderr, "TMA ERROR: %s\n", plan.error.c_str());
+    pI->print_insn(stderr);
+    abort();
+  }
+  do_tma_transfer_plan(tensormap, coords, plan, shared_mem, global_mem,
+                       smem_addr, thread, pI, is_load, reduction_op);
 }
 
 static tma_reduction_op_t decode_tma_reduction_op(const ptx_instruction *pI) {
@@ -3249,60 +2736,6 @@ static void check_tma_alignment(uint64_t dst_addr, uint64_t src_addr,
 // Read tensormap from memory, validate, parse coordinates, compute size.
 // FA3/CUTLASS may pass descriptors embedded in kernel .param storage via
 // cvta.param; those addresses are simulator param-memory offsets.
-static flash_gpgpu_sim::tma_im2col_mode
-to_im2col_mode(inst_t::tma_static_info_t::load_mode_t load_mode) {
-  using load_mode_t = inst_t::tma_static_info_t::load_mode_t;
-  switch (load_mode) {
-  case load_mode_t::TMA_LOAD_IM2COL:
-    return flash_gpgpu_sim::tma_im2col_mode::kIm2col;
-  case load_mode_t::TMA_LOAD_IM2COL_W:
-    return flash_gpgpu_sim::tma_im2col_mode::kIm2colW;
-  case load_mode_t::TMA_LOAD_IM2COL_W128:
-    return flash_gpgpu_sim::tma_im2col_mode::kIm2colW128;
-  case load_mode_t::TMA_LOAD_IM2COL_NO_OFFS:
-    return flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffs;
-  case load_mode_t::TMA_LOAD_IM2COL_NO_OFFS_W:
-    return flash_gpgpu_sim::tma_im2col_mode::kIm2colNoOffsW;
-  case load_mode_t::TMA_LOAD_TILE:
-    break;
-  }
-  fprintf(stderr, "TMA ERROR: tile mode has no im2col enumeration\n");
-  abort();
-}
-
-static void setup_tensor_tma(memory_space *global_mem, uint64_t tensormap_addr,
-                             unsigned inst_dim,
-                             const operand_info &coord_operand,
-                             ptx_thread_info *thread,
-                             tensormap_descriptor_t &out_tensormap,
-                             int32_t out_coords[5], uint32_t &out_size_in_bytes,
-                             inst_t::tma_static_info_t::load_mode_t load_mode =
-                                 inst_t::tma_static_info_t::TMA_LOAD_TILE,
-                             const int32_t im2col_info[3] = nullptr) {
-  using namespace flash_gpgpu_sim;
-  read_tensormap_descriptor(global_mem, thread->get_param_memory(),
-                            tensormap_addr, inst_dim, out_tensormap);
-  validate_tensormap(tensormap_addr, out_tensormap, inst_dim,
-                     load_mode ==
-                         inst_t::tma_static_info_t::TMA_LOAD_TILE);
-  parse_tensor_coords(thread, coord_operand, out_coords);
-
-  if (load_mode == inst_t::tma_static_info_t::TMA_LOAD_TILE) {
-    out_size_in_bytes = out_tensormap.get_tile_size_bytes();
-  } else {
-    static const int32_t zero_info[3] = {0, 0, 0};
-    const auto plan = make_tma_im2col_plan(
-        out_tensormap, out_coords, to_im2col_mode(load_mode),
-        im2col_info ? im2col_info : zero_info);
-    if (!plan.error.empty()) {
-      fprintf(stderr, "TMA ERROR: %s\n", plan.error.c_str());
-      abort();
-    }
-    out_size_in_bytes = static_cast<uint32_t>(plan.size_bytes);
-  }
-  assert(out_size_in_bytes > 0 && "TMA tensor transfer size cannot be zero");
-}
-
 // Decode the cp.async.bulk.tensor load/store mode option.  Exactly one
 // mode may be present; .tile (or no mode) is the default.
 static inst_t::tma_static_info_t::load_mode_t
@@ -3382,6 +2815,37 @@ static void parse_im2col_info(ptx_thread_info *thread,
     info[i] = static_cast<int32_t>(values[i]);
 }
 
+static void
+setup_tensor_tma(memory_space *global_mem, uint64_t tensormap_addr,
+                 unsigned inst_dim, const operand_info &coord_operand,
+                 flash_gpgpu_sim::tma_load_mode mode,
+                 const int32_t im2col_info[3], bool is_load, bool is_reduce,
+                 ptx_thread_info *thread, tensormap_descriptor_t &out_tensormap,
+                 int32_t out_coords[5], uint32_t &out_size_in_bytes) {
+  using namespace flash_gpgpu_sim;
+  read_tensormap_descriptor(global_mem, thread->get_param_memory(),
+                            tensormap_addr, inst_dim, out_tensormap);
+  validate_tensormap(tensormap_addr, out_tensormap, inst_dim,
+                     mode == tma_load_mode::kTile);
+  parse_tensor_coords(thread, coord_operand, out_coords);
+
+  const std::string error = tma_validate_descriptor(
+      out_tensormap, mode, is_load, is_reduce, out_coords);
+  if (!error.empty()) {
+    fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
+    out_tensormap.print();
+    abort();
+  }
+  tma_plan plan =
+      make_tma_plan(out_tensormap, out_coords, mode, im2col_info);
+  if (!plan.error.empty()) {
+    fprintf(stderr, "TMA ERROR: %s\n", plan.error.c_str());
+    abort();
+  }
+  out_size_in_bytes = static_cast<uint32_t>(plan.size_bytes);
+  assert(out_size_in_bytes > 0 && "TMA tensor transfer size cannot be zero");
+}
+
 // Resolved shared-memory destination or completion-barrier address.
 struct tma_shared_target_t {
   memory_space *memory;
@@ -3434,12 +2898,29 @@ do_tma_gather_scatter4(const tensormap_descriptor_t &tensormap,
     abort();
   }
   const uint32_t row_bytes = tensormap.get_tile_size_bytes();
+  const int32_t first_row_coords[5] = {coords[0], coords[1], 0, 0, 0};
+  const std::string error = flash_gpgpu_sim::tma_validate_descriptor(
+      tensormap, flash_gpgpu_sim::tma_load_mode::kTile, is_load,
+      reduction_op != tma_reduction_op_t::NONE, first_row_coords);
+  if (!error.empty()) {
+    fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
+    pI->print_insn(stderr);
+    abort();
+  }
+  flash_gpgpu_sim::tma_plan plan;
+  plan.row_bytes = row_bytes;
+  plan.size_bytes = uint64_t{4} * row_bytes;
   for (int i = 0; i < 4; ++i) {
     int32_t row_coords[5] = {coords[0], coords[1 + i], 0, 0, 0};
-    do_tma_transfer(tensormap, row_coords, shared_mem, global_mem,
-                    smem_addr + i * row_bytes, thread, pI, is_load,
-                    reduction_op, static_cast<uint64_t>(i) * row_bytes);
+    flash_gpgpu_sim::tma_plan row_plan =
+        flash_gpgpu_sim::make_tma_tile_plan(tensormap, row_coords);
+    for (auto &segment : row_plan.segments) {
+      segment.smem_offset += uint64_t{static_cast<uint64_t>(i)} * row_bytes;
+      plan.segments.push_back(segment);
+    }
   }
+  do_tma_transfer_plan(tensormap, coords, plan, shared_mem, global_mem,
+                       smem_addr, thread, pI, is_load, reduction_op);
   return 4 * row_bytes;
 }
 
@@ -3691,6 +3172,8 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
         .bulk_wait_num = 0,
         .bulk_wait_read_only = false,
         .multicast_cluster = multicast_cluster,
+        .load_mode = static_cast<inst_t::tma_static_info_t::load_mode_t>(
+            load_mode),
     };
     pI->set_tma_static_info(tma_static_info);
 
@@ -4057,8 +3540,10 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     tensormap_descriptor_t tensormap;
     int32_t coords[5];
     uint32_t size_in_bytes;
-    setup_tensor_tma(global_mem, tensormap_addr, inst_dim, ops[2], thread,
-                     tensormap, coords, size_in_bytes, load_mode, im2col_info);
+    setup_tensor_tma(global_mem, tensormap_addr, inst_dim, ops[2],
+                     static_cast<tma_load_mode>(load_mode), im2col_info,
+                     /*is_load=*/true, /*is_reduce=*/false, thread,
+                     tensormap, coords, size_in_bytes);
     if (gather4)
       size_in_bytes *= 4;
 
@@ -4125,13 +3610,10 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
         do_tma_gather_scatter4(tensormap, coords, dst_mem, global_mem,
                                dst_addr, thread, pI, true,
                                tma_reduction_op_t::NONE);
-      } else if (load_mode == load_mode_t::TMA_LOAD_TILE) {
-        do_tma_transfer(tensormap, coords, dst_mem, global_mem, dst_addr,
-                        thread, pI, true);
       } else {
-        do_tma_im2col_transfer(tensormap, coords, to_im2col_mode(load_mode),
-                               im2col_info, dst_mem, global_mem, dst_addr,
-                               thread, pI, true);
+        do_tma_transfer(tensormap, coords,
+                        static_cast<tma_load_mode>(load_mode), im2col_info,
+                        dst_mem, global_mem, dst_addr, thread, pI, true);
       }
     };
 
@@ -4179,10 +3661,14 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
 
     tensormap_descriptor_t tensormap;
     int32_t coords[5];
+    int32_t im2col_info[3] = {0, 0, 0};
     uint32_t size_in_bytes;
     setup_tensor_tma(global_mem, tensormap_addr, inst_dim,
-                     pI->get_operands()[1], thread, tensormap, coords,
-                     size_in_bytes, load_mode, im2col_info);
+                     pI->get_operands()[1],
+                     static_cast<tma_load_mode>(load_mode), im2col_info,
+                     /*is_load=*/false,
+                     reduction_op != tma_reduction_op_t::NONE, thread,
+                     tensormap, coords, size_in_bytes);
     if (scatter4)
       size_in_bytes *= 4;
     if (reduction_op != tma_reduction_op_t::NONE &&
@@ -4226,13 +3712,11 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     if (scatter4) {
       do_tma_gather_scatter4(tensormap, coords, shared_mem, global_mem,
                              src_addr, thread, pI, false, reduction_op);
-    } else if (load_mode == load_mode_t::TMA_LOAD_TILE) {
-      do_tma_transfer(tensormap, coords, shared_mem, global_mem, src_addr,
-                      thread, pI, false, reduction_op);
     } else {
-      do_tma_im2col_transfer(tensormap, coords, to_im2col_mode(load_mode),
-                             im2col_info, shared_mem, global_mem, src_addr,
-                             thread, pI, false);
+      do_tma_transfer(tensormap, coords,
+                      static_cast<tma_load_mode>(load_mode), im2col_info,
+                      shared_mem, global_mem, src_addr, thread, pI, false,
+                      reduction_op);
     }
 
     uint64_t base_dst_addr = tensormap.calculate_src_addr(coords);

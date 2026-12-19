@@ -26,20 +26,47 @@ swizzles, tensor-map updates and bulk-group synchronization. Support for a
 particular descriptor or instruction variant is bounded by the implemented
 validation and the tested cases.
 
-Swizzle modes cover none, 32/64/96/128-byte, and the 128-byte atomicity
-sub-modes (32-byte, 32-byte with 8-byte flip on stores, 64-byte), including
-the destination base phase for tiles not placed on a pattern boundary.
-The 96-byte mode has no CUDA driver enumerator and is selected through
-`tensormap.replace.tile.swizzle_mode` value 4; driver values 4-6 are the
-128-byte atomicity sub-modes and are mapped to distinct internal encodings.
-Interleaved layouts (16/32-byte) and traversal strides are honored in both
-the functional transfer and the timing address generator: a dimension
-transfers `ceil(boxDim / elementStride)` elements, dimension 0 may be
-strided only with an interleaved layout, and out-of-bounds loaded elements
-keep the descriptor fill pattern. Descriptor legality (rank, alignment,
-box/global dimensions, strides, interleave/swizzle combinations) is
-validated at `cuTensorMapEncodeTiled`, at `tensormap.replace`, and again
-at transfer time, with explicit errors instead of silent misinterpretation.
+## Layout Corners: Interleave, Im2col, Swizzle Atomicity, Sub-Byte
+
+The segment plan in `tma_packed_layout.h` is shared by the functional
+transfer and the timing AGU, so both cover exactly the same bytes and
+the mbarrier complete-tx count is the shared-tile size.
+
+- **Interleaved layouts** (16B/32B, rank >= 3): dimension 0 is the
+  channel dimension.  The dimension-0 traversal stride selects which
+  channels of each slice are loaded (`ceil(boxDim[0]/elementStrides[0])`
+  channels, compacted in shared memory), matching the driver contract.
+  32B interleave requires 32B swizzle and 32B-aligned address/strides.
+- **Im2col** (`.im2col`, `.im2col::w`, `.im2col::w::128` loads;
+  `.im2col_no_offs`, `.im2col_no_offs::w` stores): pixel-major rows of
+  loaded channels over the descriptor's pixel-box window, with halo
+  rows for the `::w` modes.  Interleaved im2col compacts the strided
+  channel selection into each pixel row; interleave is rejected for
+  the `::w` modes, as PTX requires.  `cuTensorMapEncodeIm2col` is
+  implemented (corner arrays are outermost-first `{D, H, W}`), as is
+  `cuTensorMapEncodeIm2colWide` for the `::w` modes.
+- **Swizzle**: none/32/64/96/128B plus the 128B atomicity sub-modes
+  (atom32, atom32+8B flip load-only, atom64), with the destination
+  tile's base phase included in the permutation.  96B is encodable
+  only through `tensormap.replace.tile.swizzle_mode` value 4 and
+  requires no interleave and a <=96B inner extent.  The SASS host-ABI
+  descriptor decode carries all of these modes plus interleave and
+  element strides; the raw compact SM120 descriptor has only two
+  swizzle bits, so 96B/atomicity raw encodings are not invented and
+  unknown control bits fail closed.
+- **Sub-byte packed types**: `.b4x16` (copied as-is), `.b4x16_p64`
+  (load-only, 8B packed + 8B padding per 16 lanes), `.b6x16_p32`
+  (12B + 4B padding) and `.b6p2x16` stores (one 6-bit lane per shared
+  byte, packed LSB-first).  Padding is zero-filled deterministically
+  (uninitialized on hardware).  Reduction, OOB-NaN fill, interleaved
+  layout, and the SASS frontend reject sub-byte types with precise
+  errors; the newer 48B-box `.b6p2x16` variant is not implemented.
+- Descriptor validation is fail-closed with a precise reason at encode
+  time (`cuTensorMapEncodeTiled`/`Im2col`/`Im2colWide`), at
+  `tensormap.replace`, and again at transfer time.  Driver swizzle
+  values 4-6 are the 128-byte atomicity sub-modes and are mapped to
+  distinct internal encodings (internal 4 is the PTX-only 96B mode).  A global dimension of exactly 2^32
+  is rejected rather than truncated to the internal 32-bit field.
 
 ## Tensor Reduction Stores
 
@@ -154,7 +181,7 @@ bandwidth or contention model. See `docs/cluster_noc/README.md`.
 
 `cp.async.bulk.tensor` im2col-family modes are supported functionally and
 in the timing AGU, which enumerates the same per-pixel segments as the
-functional transfer (`tma_im2col.h`):
+functional transfer (`tma_packed_layout.h`):
 
 - `.im2col` loads (3D/4D/5D), including `.multicast::cluster` (the
   `im2colInfo` operand precedes `ctaMask`) and a trailing cache-policy
@@ -177,9 +204,9 @@ the batch dimension. Out-of-bounds pixels (including partial channel
 ranges) take the descriptor OOB fill on loads.
 
 Known limits, all rejected with an explicit error rather than silently
-mis-copied: interleaved im2col layouts, tensor reduction combined with
-an im2col mode, load modes used as stores (and vice versa), and ranks
-below 3. Element strides step the traversal and wrap at the window
+mis-copied: interleaved layouts in the `::w` modes, tensor reduction
+combined with an im2col mode, load modes used as stores (and vice
+versa), and ranks below 3. Element strides step the traversal and wrap at the window
 bound; the stride-1 case is exact, while stride overshoot at a window
 edge is modeled as wrap-to-lower-bound.
 

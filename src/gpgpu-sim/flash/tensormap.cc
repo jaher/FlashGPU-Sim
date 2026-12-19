@@ -387,10 +387,22 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
 
     } else if (is_elemtype) {
       // tensormap.replace.tile.elemtype [dst], value
+      // PTX elemtype numbering differs from the internal/driver
+      // numbering for the float types; map it explicitly.  Values
+      // 13-15 are the sub-byte packed types.
       uint32_t value = get_operand_u32(thread, pI->src1());
-      if (value > TMA_DTYPE_TF32_FTZ)
+      static const uint32_t kPtxElemtypeToInternal[] = {
+          TMA_DTYPE_U8,       TMA_DTYPE_U16,    TMA_DTYPE_U32,
+          TMA_DTYPE_S32,      TMA_DTYPE_U64,    TMA_DTYPE_S64,
+          TMA_DTYPE_F16,      TMA_DTYPE_F32,    TMA_DTYPE_F32_FTZ,
+          TMA_DTYPE_F64,      TMA_DTYPE_BF16,   TMA_DTYPE_TF32,
+          TMA_DTYPE_TF32_FTZ, TMA_DTYPE_B4X16,  TMA_DTYPE_B4X16_P64,
+          TMA_DTYPE_B6X16,
+      };
+      if (value >= sizeof(kPtxElemtypeToInternal) /
+                       sizeof(kPtxElemtypeToInternal[0]))
         reject_replace("elemtype", value);
-      desc.fields.tensorDataType = value;
+      desc.fields.tensorDataType = kPtxElemtypeToInternal[value];
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.elemtype [0x%x] = %u\n",
                          (unsigned)tensormap_addr, value);
 
@@ -418,6 +430,10 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
 
     } else if (is_swizzle_atomicity) {
       // tensormap.replace.tile.swizzle_atomicity [dst], value
+      // 0=16B, 1=32B, 2=32B+8B flip, 3=64B.  Atomicity other than
+      // 16B is only valid with 128-byte swizzle; it selects the
+      // internal atomicity sub-mode encoding.  Setting 16B on an
+      // atomicity sub-mode returns it to plain 128-byte swizzle.
       uint32_t value = get_operand_u32(thread, pI->src1());
       // Atomicity sub-modes exist only for 128-byte swizzle; every other
       // mode (including 96-byte) requires 16-byte atomicity (value 0).

@@ -24,6 +24,14 @@ class ptx_instruction;
 #define TMA_DTYPE_F32_FTZ 10u
 #define TMA_DTYPE_TF32 11u
 #define TMA_DTYPE_TF32_FTZ 12u
+// Sub-byte packed types.  Values match both the PTX tensormap.replace
+// .elemtype encoding and CUtensorMapDataType: 13=.b4x16 /
+// 16U4_ALIGN8B, 14=.b4x16_p64 / 16U4_ALIGN16B, 15=.b6x16_p32 on loads
+// and .b6p2x16 on stores / 16U6_ALIGN16B.  Dimensions count scalar
+// lanes, not packed containers.
+#define TMA_DTYPE_B4X16 13u
+#define TMA_DTYPE_B4X16_P64 14u
+#define TMA_DTYPE_B6X16 15u
 
 // Interleave layout modes (in bytes)
 #define TMA_INTERLEAVE_NONE 0u
@@ -75,33 +83,61 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
   } fields;
 
   // Helpers
-  uint32_t get_element_size() const {
+  bool is_subbyte() const {
+    return fields.tensorDataType >= TMA_DTYPE_B4X16 &&
+           fields.tensorDataType <= TMA_DTYPE_B6X16;
+  }
+  // Bits per scalar element in global memory (0 for unknown types).
+  uint32_t get_element_bits() const {
     switch (fields.tensorDataType) {
     case TMA_DTYPE_U8:
-      return 1;
+      return 8;
     case TMA_DTYPE_U16:
     case TMA_DTYPE_F16:
     case TMA_DTYPE_BF16:
-      return 2;
+      return 16;
     case TMA_DTYPE_U32:
     case TMA_DTYPE_S32:
     case TMA_DTYPE_F32:
     case TMA_DTYPE_F32_FTZ:
     case TMA_DTYPE_TF32:
     case TMA_DTYPE_TF32_FTZ:
-      return 4;
+      return 32;
     case TMA_DTYPE_U64:
     case TMA_DTYPE_S64:
     case TMA_DTYPE_F64:
-      return 8;
-    default:
+      return 64;
+    case TMA_DTYPE_B4X16:
+    case TMA_DTYPE_B4X16_P64:
       return 4;
+    case TMA_DTYPE_B6X16:
+      return 6;
+    default:
+      return 0;
     }
+  }
+  // Shared-memory bytes per element.  The padded sub-byte types occupy
+  // one byte per lane in shared memory (packed data plus padding); the
+  // unpadded .b4x16 type occupies half a byte per lane and reports 0
+  // here -- use get_smem_row_bytes() for row sizing.
+  uint32_t get_element_size() const {
+    if (fields.tensorDataType == TMA_DTYPE_B4X16)
+      return 0;
+    if (is_subbyte())
+      return 1;
+    uint32_t bits = get_element_bits();
+    return bits == 0 ? 4 : bits / 8;
+  }
+  // Shared-memory bytes for a row of `elements` dimension-0 elements.
+  uint64_t get_smem_row_bytes(uint32_t elements) const {
+    if (fields.tensorDataType == TMA_DTYPE_B4X16)
+      return elements / 2;
+    return uint64_t{elements} * get_element_size();
   }
   // Traversal stride for a dimension.  Dimension 0 may only be strided
   // with an interleaved layout; without interleave the field is ignored
-  // (CUDA driver API contract), so it reads as 1.  A stored 0 is invalid
-  // and reported by validate(); treat it as 1 here to stay total.
+  // (CUDA driver API contract), so it reads as 1.  A stored 0 (common
+  // in tensormap.replace-built descriptors) also reads as 1.
   uint32_t traversal_stride(uint32_t dim) const {
     if (dim == 0 && fields.interleave == TMA_INTERLEAVE_NONE)
       return 1;
@@ -115,30 +151,31 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
     return (fields.boxDim[dim] + stride - 1) / stride;
   }
   // Pure helpers (inline so unit tests can use them without linking
-  // tensormap.cc).
+  // tensormap.cc).  Tile size is the shared-memory footprint, which is
+  // also the mbarrier complete-tx byte count.
   uint32_t get_tile_size_bytes() const {
     if (fields.tensorRank > 4)
       return 0;
-    uint64_t total_elements = 1;
+    uint64_t rows = 1;
     uint32_t dims = num_dims();
-    for (uint32_t i = 0; i < dims; i++) {
-      total_elements *= loaded_box_dim(i);
-      if (total_elements > 0xffffffffull)
+    for (uint32_t i = 1; i < dims; i++) {
+      rows *= loaded_box_dim(i);
+      if (rows > 0xffffffffull)
         return 0;
     }
-    uint64_t bytes = total_elements * get_element_size();
+    uint64_t bytes = rows * get_smem_row_bytes(loaded_box_dim(0));
     return bytes > 0xffffffffull ? 0 : static_cast<uint32_t>(bytes);
   }
   // Descriptor legality per the CUDA driver API / PTX tensor rules.
   // Returns nullptr when legal, otherwise a static reason string.  This
   // checks the descriptor in isolation; direction-specific rules (the
-  // 8-byte-flip sub-mode is store-only) are checked by the transfer.
+  // 8-byte-flip sub-mode is load-only) are checked by the transfer.
   const char *validate() const {
     if (fields.tensorRank > 4)
       return "tensor rank exceeds 5 dimensions";
     if (fields.globalAddress == 0)
       return "global address is null";
-    if (fields.tensorDataType > TMA_DTYPE_TF32_FTZ)
+    if (fields.tensorDataType > TMA_DTYPE_B6X16)
       return "unsupported tensor element type";
     if (fields.interleave > TMA_INTERLEAVE_32B)
       return "invalid interleave layout";
@@ -168,7 +205,26 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
       if (fields.globalStrides[i] >= (1ull << 40))
         return "global stride is not below 2^40";
     }
-    const uint32_t inner_bytes = fields.boxDim[0] * get_element_size();
+    const uint32_t inner_bytes =
+        static_cast<uint32_t>(get_smem_row_bytes(loaded_box_dim(0)));
+    if (is_subbyte()) {
+      // Sub-byte rules mirror tma_validate_descriptor (direction-specific
+      // rules such as .b4x16_p64 store rejection live there).
+      if (fields.interleave != TMA_INTERLEAVE_NONE)
+        return "sub-byte element types do not support interleaved layout";
+      if (fields.oobFill == TMA_OOB_NAN)
+        return "OOB-NaN fill does not support sub-byte element types";
+      if (fields.tensorDataType != TMA_DTYPE_B4X16 &&
+          fields.boxDim[0] != 128)
+        return "padded sub-byte inner dimension must be exactly 128 lanes";
+      if (fields.tensorDataType != TMA_DTYPE_B4X16 &&
+          fields.swizzle != TMA_SWIZZLE_NONE &&
+          fields.swizzle != TMA_SWIZZLE_128B &&
+          fields.swizzle != TMA_SWIZZLE_128B_ATOM_32B &&
+          fields.swizzle != TMA_SWIZZLE_128B_ATOM_64B)
+        return "padded sub-byte types support only no swizzle or "
+               "128-byte swizzle without 8-byte flip";
+    }
     if (fields.interleave == TMA_INTERLEAVE_NONE && inner_bytes % 16 != 0)
       return "box inner dimension is not a multiple of 16 bytes";
     switch (fields.swizzle) {
@@ -204,11 +260,11 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
   // Signed coords support OOB tile origins (negative coordinates).
   uint64_t calculate_src_addr(const int32_t coords[5]) const {
     int64_t byte_offset = 0;
-    uint32_t elem_size = get_element_size();
     uint32_t dims = num_dims();
     for (uint32_t i = 0; i < dims; i++) {
       if (i == 0) {
-        byte_offset += static_cast<int64_t>(coords[i]) * elem_size;
+        byte_offset += static_cast<int64_t>(coords[i]) *
+                       static_cast<int64_t>(get_element_bits()) / 8;
       } else {
         byte_offset += static_cast<int64_t>(coords[i]) *
                        static_cast<int64_t>(fields.globalStrides[i - 1]);
@@ -248,13 +304,20 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
   }
   uint32_t im2col_channels_per_pixel() const { return fields.boxDim[0]; }
   uint32_t im2col_pixels_per_column() const { return fields.boxDim[1]; }
-  // Packed corners for spatial dimension index 1=W, 2=H, 3=D (the tensor
-  // dimension index of that spatial axis; dimension 0 is C).
+  // Packed corners for spatial dimension index 1=W, 2=H, 3=D.
   uint32_t im2col_packed_corners(unsigned spatial_dim) const {
     return fields.boxDim[spatial_dim + 1];
   }
+  // Loaded channels per pixel after the dimension-0 traversal stride.
+  uint32_t im2col_loaded_channels() const {
+    uint32_t stride = traversal_stride(0);
+    return (im2col_channels_per_pixel() + stride - 1) / stride;
+  }
+  uint64_t get_im2col_row_bytes() const {
+    return get_smem_row_bytes(im2col_loaded_channels());
+  }
   uint32_t get_im2col_size_bytes(uint32_t pixels) const {
-    return pixels * im2col_channels_per_pixel() * get_element_size();
+    return static_cast<uint32_t>(pixels * get_im2col_row_bytes());
   }
   bool is_valid() const {
     return fields.tensorRank <= 4 && fields.globalAddress != 0;

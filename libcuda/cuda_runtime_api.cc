@@ -161,6 +161,7 @@ typedef enum CUoutput_mode_enum {
 #include "../src/cuda-sim/ptx_ir.h"
 #include "../src/cuda-sim/ptx_loader.h"
 #include "../src/cuda-sim/ptx_parser.h"
+#include "../src/gpgpu-sim/flash/tma_packed_layout.h"
 #include "../src/gpgpu-sim/flash/tensormap.h"
 #include "../src/gpgpu-sim/flash/sass/runtime/runtime_adapter.h"
 #include "../src/gpgpu-sim/gpu-sim.h"
@@ -5962,6 +5963,111 @@ CUresult CUDAAPI cuInit(unsigned int Flags) {
   return CUDA_SUCCESS;
 }
 
+
+namespace {
+// Driver CUtensorMapSwizzle numbering differs from the internal
+// encoding for the atomicity sub-modes (driver 4/5/6, internal 5/6/7;
+// internal 4 is 96B, which the driver API cannot encode).
+bool map_driver_swizzle(CUtensorMapSwizzle swizzle, uint32_t &internal) {
+  switch (swizzle) {
+  case CU_TENSOR_MAP_SWIZZLE_NONE:
+    internal = TMA_SWIZZLE_NONE;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_32B:
+    internal = TMA_SWIZZLE_32B;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_64B:
+    internal = TMA_SWIZZLE_64B;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_128B:
+    internal = TMA_SWIZZLE_128B;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B:
+    internal = TMA_SWIZZLE_128B_ATOM_32B;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B_FLIP_8B:
+    internal = TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B;
+    return true;
+  case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_64B:
+    internal = TMA_SWIZZLE_128B_ATOM_64B;
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool map_driver_dtype(CUtensorMapDataType type, uint32_t &internal) {
+  switch (type) {
+  case CU_TENSOR_MAP_DATA_TYPE_UINT8:
+    internal = TMA_DTYPE_U8;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_UINT16:
+    internal = TMA_DTYPE_U16;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_UINT32:
+    internal = TMA_DTYPE_U32;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_INT32:
+    internal = TMA_DTYPE_S32;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_UINT64:
+    internal = TMA_DTYPE_U64;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_INT64:
+    internal = TMA_DTYPE_S64;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_FLOAT16:
+    internal = TMA_DTYPE_F16;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_FLOAT32:
+    internal = TMA_DTYPE_F32;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_FLOAT64:
+    internal = TMA_DTYPE_F64;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_BFLOAT16:
+    internal = TMA_DTYPE_BF16;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ:
+    internal = TMA_DTYPE_F32_FTZ;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32:
+    internal = TMA_DTYPE_TF32;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ:
+    internal = TMA_DTYPE_TF32_FTZ;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B:
+    internal = TMA_DTYPE_B4X16;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B:
+    internal = TMA_DTYPE_B4X16_P64;
+    return true;
+  case CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B:
+    internal = TMA_DTYPE_B6X16;
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Shared encode-time validation through the same descriptor gate the
+// transfer path uses, so an accepted descriptor is executable and a
+// rejected one fails here with the precise reason on stderr.
+CUresult validate_encoded_descriptor(const tensormap_descriptor_t &desc,
+                                     flash_gpgpu_sim::tma_load_mode mode,
+                                     const char *api) {
+  const int32_t coords[5] = {0, 0, 0, 0, 0};
+  const std::string error = flash_gpgpu_sim::tma_validate_descriptor(
+      desc, mode, /*is_load=*/true, /*is_reduce=*/false, coords);
+  if (!error.empty()) {
+    printf("WARNING: %s: %s\n", api, error.c_str());
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return CUDA_SUCCESS;
+}
+} // namespace
+
 extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
     CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
     cuuint32_t tensorRank, void *globalAddress,
@@ -6022,73 +6128,19 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
       return CUDA_ERROR_INVALID_VALUE;
   }
 
+  uint32_t internal_swizzle = 0;
+  if (!map_driver_swizzle(swizzle, internal_swizzle))
+    return CUDA_ERROR_INVALID_VALUE;
+
   tensormap_descriptor_t desc;
   memset(&desc, 0, sizeof(desc));
 
   desc.fields.globalAddress = reinterpret_cast<uint64_t>(globalAddress);
-  desc.fields.tensorRank = tensorRank - 1;  // API: 1-based → internal: 0-based
-
-  // Map CUDA API data type enum to internal TMA dtype constants
-  switch (tensorDataType) {
-    case CU_TENSOR_MAP_DATA_TYPE_UINT8:
-      desc.fields.tensorDataType = TMA_DTYPE_U8;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT16:
-      desc.fields.tensorDataType = TMA_DTYPE_U16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT32:
-      desc.fields.tensorDataType = TMA_DTYPE_U32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_INT32:
-      desc.fields.tensorDataType = TMA_DTYPE_S32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT64:
-      desc.fields.tensorDataType = TMA_DTYPE_U64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_INT64:
-      desc.fields.tensorDataType = TMA_DTYPE_S64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT16:
-      desc.fields.tensorDataType = TMA_DTYPE_F16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32:
-      desc.fields.tensorDataType = TMA_DTYPE_F32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT64:
-      desc.fields.tensorDataType = TMA_DTYPE_F64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_BFLOAT16:
-      desc.fields.tensorDataType = TMA_DTYPE_BF16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ:
-      desc.fields.tensorDataType = TMA_DTYPE_F32_FTZ;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32:
-      desc.fields.tensorDataType = TMA_DTYPE_TF32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ:
-      desc.fields.tensorDataType = TMA_DTYPE_TF32_FTZ;
-      break;
-    default:
-      printf("WARNING: cuTensorMapEncodeTiled: unsupported tensorDataType %d\n",
-             (int)tensorDataType);
-      return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  // Without interleave the box inner dimension must be a multiple of
-  // 16 bytes and no wider than the swizzle size.
-  if (interleave == CU_TENSOR_MAP_INTERLEAVE_NONE) {
-    const uint32_t inner_bytes = boxDim[0] * desc.get_element_size();
-    if (inner_bytes % 16 != 0)
-      return CUDA_ERROR_INVALID_VALUE;
-    const uint32_t swizzle_limit =
-        swizzle == CU_TENSOR_MAP_SWIZZLE_32B   ? 32
-        : swizzle == CU_TENSOR_MAP_SWIZZLE_64B ? 64
-        : swizzle == CU_TENSOR_MAP_SWIZZLE_NONE
-            ? 0
-            : 128; // 128B and its atomicity sub-modes
-    if (swizzle_limit != 0 && inner_bytes > swizzle_limit)
-      return CUDA_ERROR_INVALID_VALUE;
+  desc.fields.tensorRank = tensorRank - 1;  // API: 1-based -> internal: 0-based
+  if (!map_driver_dtype(tensorDataType, desc.fields.tensorDataType)) {
+    printf("WARNING: cuTensorMapEncodeTiled: unsupported tensorDataType %d\n",
+           (int)tensorDataType);
+    return CUDA_ERROR_INVALID_VALUE;
   }
 
   for (cuuint32_t i = 0; i < tensorRank; i++) {
@@ -6100,38 +6152,18 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
             ? 1
             : elementStrides[i];
   }
-  for (cuuint32_t i = 0; i < tensorRank - 1; i++) {
+  for (cuuint32_t i = 0; i + 1 < tensorRank; i++) {
     desc.fields.globalStrides[i] = globalStrides[i];
   }
 
   desc.fields.interleave = static_cast<uint32_t>(interleave);
-  // Map the driver swizzle enum to the internal encoding.  The values
-  // diverge above 128B: driver 4/5/6 are the 128B atomicity sub-modes,
-  // while internal 4 is the PTX-only 96B swizzle.
-  switch (swizzle) {
-    case CU_TENSOR_MAP_SWIZZLE_NONE:
-      desc.fields.swizzle = TMA_SWIZZLE_NONE;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_32B:
-      desc.fields.swizzle = TMA_SWIZZLE_32B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_64B:
-      desc.fields.swizzle = TMA_SWIZZLE_64B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_32B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B_FLIP_8B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_64B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_64B;
-      break;
-  }
+  desc.fields.swizzle = internal_swizzle;
   desc.fields.oobFill = static_cast<uint32_t>(oobFill);
+
+  const CUresult valid = validate_encoded_descriptor(
+      desc, flash_gpgpu_sim::tma_load_mode::kTile, "cuTensorMapEncodeTiled");
+  if (valid != CUDA_SUCCESS)
+    return valid;
 
   memcpy(tensorMap, &desc, sizeof(desc));
   return CUDA_SUCCESS;
@@ -6150,7 +6182,8 @@ CUresult encode_im2col_descriptor(
     const int32_t upper[4], cuuint32_t channelsPerPixel,
     cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
     CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
-    CUtensorMapFloatOOBfill oobFill) {
+    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill,
+    const char *api) {
   if (!tensorMap || !globalAddress || !globalDim || !globalStrides ||
       !elementStrides)
     return CUDA_ERROR_INVALID_VALUE;
@@ -6162,16 +6195,26 @@ CUresult encode_im2col_descriptor(
     return CUDA_ERROR_INVALID_VALUE;
   if (pixelsPerColumn == 0 || pixelsPerColumn > 1024)
     return CUDA_ERROR_INVALID_VALUE;
-  if (swizzle > CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B)
+  // Enum arguments are range-checked as unsigned so negative values
+  // cannot slip past the upper bounds.  Im2col swizzle stops at the
+  // 128B/32B-atomicity sub-mode (driver contract).
+  if (static_cast<unsigned>(swizzle) >
+          CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B ||
+      static_cast<unsigned>(interleave) > CU_TENSOR_MAP_INTERLEAVE_32B ||
+      static_cast<unsigned>(l2Promotion) >
+          CU_TENSOR_MAP_L2_PROMOTION_L2_256B ||
+      static_cast<unsigned>(oobFill) >
+          CU_TENSOR_MAP_FLOAT_OOB_FILL_NAN_REQUEST_ZERO_FMA)
     return CUDA_ERROR_INVALID_VALUE;
-  if (interleave > CU_TENSOR_MAP_INTERLEAVE_32B)
+  uint32_t internal_swizzle = 0;
+  if (!map_driver_swizzle(swizzle, internal_swizzle))
     return CUDA_ERROR_INVALID_VALUE;
 
   // Corner offset ranges narrow with rank (driver API contract).
   const int32_t corner_limit =
       tensorRank == 3 ? 32768 : (tensorRank == 4 ? 128 : 16);
   for (cuuint32_t i = 0; i < tensorRank; i++) {
-    if (globalDim[i] == 0)
+    if (globalDim[i] == 0 || globalDim[i] > 0xffffffffull)
       return CUDA_ERROR_INVALID_VALUE;
     if (elementStrides[i] == 0 || elementStrides[i] > 8)
       return CUDA_ERROR_INVALID_VALUE;
@@ -6194,51 +6237,10 @@ CUresult encode_im2col_descriptor(
   desc.fields.globalAddress = reinterpret_cast<uint64_t>(globalAddress);
   desc.fields.tensorRank = tensorRank - 1;
 
-  switch (tensorDataType) {
-    case CU_TENSOR_MAP_DATA_TYPE_UINT8:
-      desc.fields.tensorDataType = TMA_DTYPE_U8;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT16:
-      desc.fields.tensorDataType = TMA_DTYPE_U16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT32:
-      desc.fields.tensorDataType = TMA_DTYPE_U32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_INT32:
-      desc.fields.tensorDataType = TMA_DTYPE_S32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_UINT64:
-      desc.fields.tensorDataType = TMA_DTYPE_U64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_INT64:
-      desc.fields.tensorDataType = TMA_DTYPE_S64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT16:
-      desc.fields.tensorDataType = TMA_DTYPE_F16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32:
-      desc.fields.tensorDataType = TMA_DTYPE_F32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT64:
-      desc.fields.tensorDataType = TMA_DTYPE_F64;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_BFLOAT16:
-      desc.fields.tensorDataType = TMA_DTYPE_BF16;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ:
-      desc.fields.tensorDataType = TMA_DTYPE_F32_FTZ;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32:
-      desc.fields.tensorDataType = TMA_DTYPE_TF32;
-      break;
-    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ:
-      desc.fields.tensorDataType = TMA_DTYPE_TF32_FTZ;
-      break;
-    default:
-      printf("WARNING: cuTensorMapEncodeIm2col: unsupported tensorDataType "
-             "%d\n",
-             (int)tensorDataType);
-      return CUDA_ERROR_INVALID_VALUE;
+  if (!map_driver_dtype(tensorDataType, desc.fields.tensorDataType)) {
+    printf("WARNING: %s: unsupported tensorDataType %d\n", api,
+           (int)tensorDataType);
+    return CUDA_ERROR_INVALID_VALUE;
   }
 
   for (cuuint32_t i = 0; i < tensorRank; i++) {
@@ -6255,29 +6257,15 @@ CUresult encode_im2col_descriptor(
         tensormap_descriptor_t::pack_im2col_corners(lower[d], upper[d]);
 
   desc.fields.interleave = static_cast<uint32_t>(interleave);
-  // Map the driver swizzle enum to the internal encoding, as in
-  // cuTensorMapEncodeTiled: driver 4 is 128B with 32-byte atomicity,
-  // while internal 4 is the PTX-only 96B swizzle.
-  switch (swizzle) {
-    case CU_TENSOR_MAP_SWIZZLE_NONE:
-      desc.fields.swizzle = TMA_SWIZZLE_NONE;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_32B:
-      desc.fields.swizzle = TMA_SWIZZLE_32B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_64B:
-      desc.fields.swizzle = TMA_SWIZZLE_64B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B;
-      break;
-    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B:
-      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_32B;
-      break;
-    default:
-      return CUDA_ERROR_INVALID_VALUE;
-  }
+  desc.fields.swizzle = internal_swizzle;
   desc.fields.oobFill = static_cast<uint32_t>(oobFill);
+
+  // Same descriptor gate the transfer path uses (im2col mode; the wide
+  // modes share this encoding and are gated again at transfer time).
+  const CUresult valid = validate_encoded_descriptor(
+      desc, flash_gpgpu_sim::tma_load_mode::kIm2col, api);
+  if (valid != CUDA_SUCCESS)
+    return valid;
 
   memcpy(tensorMap, &desc, sizeof(desc));
   return CUDA_SUCCESS;
@@ -6292,8 +6280,7 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2col(
     const int *pixelBoxUpperCorner, cuuint32_t channelsPerPixel,
     cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
     CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
-    CUtensorMapL2promotion /*l2Promotion*/,
-    CUtensorMapFloatOOBfill oobFill) {
+    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
@@ -6313,7 +6300,8 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2col(
   return encode_im2col_descriptor(
       tensorMap, tensorDataType, tensorRank, globalAddress, globalDim,
       globalStrides, lower, upper, channelsPerPixel, pixelsPerColumn,
-      elementStrides, interleave, swizzle, oobFill);
+      elementStrides, interleave, swizzle, l2Promotion, oobFill,
+      "cuTensorMapEncodeIm2col");
 }
 
 extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2colWide(
@@ -6323,7 +6311,7 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2colWide(
     int pixelBoxUpperCornerWidth, cuuint32_t channelsPerPixel,
     cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
     CUtensorMapInterleave interleave, CUtensorMapIm2ColWideMode mode,
-    CUtensorMapSwizzle swizzle, CUtensorMapL2promotion /*l2Promotion*/,
+    CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2Promotion,
     CUtensorMapFloatOOBfill oobFill) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
@@ -6339,7 +6327,8 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2colWide(
   return encode_im2col_descriptor(
       tensorMap, tensorDataType, tensorRank, globalAddress, globalDim,
       globalStrides, lower, upper, channelsPerPixel, pixelsPerColumn,
-      elementStrides, interleave, swizzle, oobFill);
+      elementStrides, interleave, swizzle, l2Promotion, oobFill,
+      "cuTensorMapEncodeIm2colWide");
 }
 
 CUresult CUDAAPI cuDriverGetVersion(int *driverVersion) {
@@ -9741,7 +9730,9 @@ __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
     return cudaErrorInvalidValue;
   }
 
-  if (strcmp(symbol, "cuTensorMapEncodeTiled") == 0 && cudaVersion < 12000) {
+  if ((strcmp(symbol, "cuTensorMapEncodeTiled") == 0 ||
+       strcmp(symbol, "cuTensorMapEncodeIm2col") == 0) &&
+      cudaVersion < 12000) {
     *funcPtr = NULL;
     if (driverStatus) {
       *driverStatus = cudaDriverEntryPointVersionNotSufficent;
