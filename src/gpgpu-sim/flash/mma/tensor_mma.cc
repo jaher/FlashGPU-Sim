@@ -350,6 +350,18 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
   }
   int input_type = atype;
 
+  // Third scalar type is the B input type; .s8/.u8 (and mixed .s8.u8 /
+  // .u8.s8) forms differ only in how packed bytes are extended.
+  int b_input_type = input_type;
+  if (scalar_types.size() >= 3) {
+    auto it = scalar_types.begin();
+    ++it;
+    ++it;
+    b_input_type = *it;
+  }
+  const bool a_is_signed = (input_type != U8_TYPE);
+  const bool b_is_signed = (b_input_type != U8_TYPE);
+
   bool is_f16_type = (input_type == F16_TYPE);
   bool is_bf16_type = (input_type == BF16_TYPE);
   bool is_tf32_type = (input_type == TF32_TYPE);
@@ -435,11 +447,13 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
     // S8/U8 M8N8K16 requires specialized implementation due to smaller M
     // dimension
     if (shape == MMA_M8N8K16) {
-      tensor_mma_s8_m8n8k16_impl(pI, core, inst, saturate, tid, dst);
+      tensor_mma_s8_m8n8k16_impl(pI, core, inst, saturate, a_is_signed,
+                                 b_is_signed, tid, dst);
       return;
     }
     // S8/U8 integer MMA implementation for M16N8K16/K32
-    tensor_mma_s8_impl(pI, core, inst, M, N, K, saturate, tid, dst);
+    tensor_mma_s8_impl(pI, core, inst, M, N, K, saturate, a_is_signed,
+                       b_is_signed, tid, dst);
     return;
   } else if (is_f64_type) {
     // FP64 (DMMA) implementation for M16N8K4/K8

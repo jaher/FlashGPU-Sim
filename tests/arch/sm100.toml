@@ -57,6 +57,8 @@ sources = [
 
   # SM100 FP8 warp-level MMA integration tests.
   "mma/mma_fp8_test.cu",
+  # Warp-level MMA tests.
+  "mma/mma_s8_test.cu",
 
   # SM100 standalone calibration microbenchmarks.
   "microbench/tma/tma_throughput_bench.cu",
