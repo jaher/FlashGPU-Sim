@@ -528,6 +528,9 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.scaled::n2::ue8m0 TC; return SCALED_N2_UE8M0_OPTION;
 
 \.ftz	TC; return FTZ_OPTION;
+\.noftz	TC; return NOFTZ_OPTION;
+\.fractional	TC; return FRACTIONAL_OPTION;
+\.range	TC; return RANGE_OPTION;
 
 \.neg	TC; return NEG_OPTION;
 
@@ -572,13 +575,13 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.notanumber   TC; return NOTANUMBER_OPTION;
 \.normal   TC; return NORMAL_OPTION;
 \.subnormal   TC; return SUBNORMAL_OPTION;
-\.fractional   TC; return FRACTIONAL_OPTION;
-\.range   TC; return RANGE_OPTION;
 \.cvt   TC; return CVT_OPTION;
 \.L2::evict_last   TC; return EVICT_LAST_OPTION;
 \.L2::evict_normal   TC; return EVICT_NORMAL_OPTION;
 \.L2::evict_first   TC; return EVICT_FIRST_OPTION;
 \.L2::evict_unchanged   TC; return EVICT_UNCHANGED_OPTION;
+\.L2::evict_no_allocate   TC; return EVICT_NO_ALLOCATE_OPTION;
+\.L2::no_allocate   TC; return EVICT_NO_ALLOCATE_OPTION;
 
 \.init  TC; return INIT_OPTION;
 \.inval TC; return INVAL_OPTION;
@@ -713,11 +716,6 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.L1::evict_last TC; return EVICT_OPTION;
 \.L1::evict_unchanged TC; return EVICT_OPTION;
 \.L1::no_allocate TC; return EVICT_OPTION;
-\.L2::evict_normal TC; return EVICT_OPTION;
-\.L2::evict_first TC; return EVICT_OPTION;
-\.L2::evict_last TC; return EVICT_OPTION;
-\.L2::evict_unchanged TC; return EVICT_OPTION;
-\.L2::no_allocate TC; return EVICT_OPTION;
 \.alias TC; return ALIAS_OPTION;
 \.L1 TC; return L1_OPTION;
 \.L2::256B TC; return L2_OPTION;
@@ -733,7 +731,6 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 ::y TC; return CLC_DIM_Y_OPTION;
 ::z TC; return CLC_DIM_Z_OPTION;
 \.proxy TC; return PROXY_OPTION;
-\.noftz TC; return NOFTZ_OPTION;
 \.async TC; return ASYNC_OPTION;
 \.tensormap TC; return TENSORMAP_OPTION;
 \.read TC; return READ_OPTION;

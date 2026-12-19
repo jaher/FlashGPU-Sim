@@ -36,6 +36,7 @@
 #include "instructions.h"
 #include "../gpgpu-sim/flash/mma/mma_trace.h"
 #include "../gpgpu-sim/flash/mma/tensor_mma.h"
+#include "cache_policy_atom.h"
 #include "half.h"
 #include "half.hpp"
 #include "opcodes.h"
@@ -105,8 +106,12 @@ static bool ptx_has_option(const ptx_instruction *pI, int option) {
 static void reject_unsupported_atom_red(const ptx_instruction *pI,
                                         bool is_red) {
   const char *reason = NULL;
-  if (pI->get_vector() != 0)
-    reason = "vector (.v2/.v4) form is not supported";
+  const bool v2_f32_rmw =
+      pI->get_vector() == V2_TYPE && pI->get_type() == F32_TYPE &&
+      (pI->get_atomic() == ATOMIC_ADD || pI->get_atomic() == ATOMIC_MIN ||
+       pI->get_atomic() == ATOMIC_MAX);
+  if (pI->get_vector() != 0 && !v2_f32_rmw)
+    reason = "vector form is not supported (only .v2.f32 add/min/max)";
   else if (is_red && ptx_has_option(pI, ASYNC_OPTION))
     reason = "red.async is not supported";
   else if (is_red && ptx_has_option(pI, ACQUIRE_OPTION))
@@ -1540,9 +1545,39 @@ void bar_callback(const inst_t *inst, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
 }
 
+namespace {
+// Shared f32 read-modify-write for the supported atom/red subset.  The
+// .noftz helpers preserve subnormals; plain f32 add/min/max in this subset
+// use the same operation so scalar and .v2 forms cannot diverge.
+float atom_red_f32_result(unsigned atomic_spec, float old_value,
+                          float operand) {
+  switch (atomic_spec) {
+    case ATOMIC_ADD:
+      return flash_gpgpu_sim::atom_f32_add_noftz(old_value, operand);
+    case ATOMIC_MIN:
+      return flash_gpgpu_sim::atom_f32_min_noftz(old_value, operand);
+    case ATOMIC_MAX:
+      return flash_gpgpu_sim::atom_f32_max_noftz(old_value, operand);
+    default:
+      printf("Execution error: unsupported f32 atom/red operation\n");
+      fflush(stdout);
+      abort();
+  }
+}
+
+[[noreturn]] void fail_createpolicy(const ptx_instruction *pI,
+                                    const char *why) {
+  printf("GPGPU-Sim PTX: ERROR ** createpolicy %s: %s\n", why,
+         pI->get_source());
+  fflush(stdout);
+  abort();
+}
+}  // namespace
+
 // Shared read-modify-write for atom and red. Operand layout differs:
 //   atom.space.op.type d, [a], b[, c];   (d receives the old value)
 //   red.space.op.type [a], b;            (no return value)
+// The .v2.f32 add/min/max forms take/return a two-element vector b/d.
 void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
                        bool is_red) {
   const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
@@ -1570,7 +1605,10 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
 
   // Get operand values
   src1_data = thread->get_operand_value(src1, src1, to_type, thread, 1);  // a
-  if (!is_red && dst.get_symbol()->type()) {
+  if (pI->get_vector() != 0) {
+    // .v2.f32: handled below once the address is decoded; the scalar
+    // operand fetch would misread the vector source/destination.
+  } else if (!is_red && dst.get_symbol()->type()) {
     src2_data = thread->get_operand_value(src2, dst, to_type, thread, 1);  // b
   } else {
     // atom with dest '_', or red (no dest register)
@@ -1591,6 +1629,37 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
   decode_space(space, thread, src1, mem, effective_address);
   assert(mem);
   assert(space == global_space || space == shared_space);
+
+  if (pI->get_vector() != 0) {
+    // .v2.f32 add/min/max (validated in ptx_instruction): one 8-byte
+    // read-modify-write; atom also returns the old pair to its vector
+    // destination, red has no destination register.
+    if ((effective_address & 7ULL) != 0 || !src2.is_vector() ||
+        src2.get_vect_nelem() != 2 ||
+        (!is_red && (!dst.is_vector() || dst.get_vect_nelem() != 2))) {
+      printf(
+          "Execution error: atom/red .v2.f32 needs an 8-byte aligned "
+          "address and two-element vector operands\n");
+      fflush(stdout);
+      abort();
+    }
+    float old_pair[2] = {0.0f, 0.0f};
+    mem->read(effective_address, sizeof(old_pair), old_pair);
+    ptx_reg_t operand_pair[2] = {};
+    thread->get_vector_operand_values(src2, operand_pair, 2);
+    float new_pair[2];
+    for (unsigned i = 0; i < 2; ++i) {
+      new_pair[i] = atom_red_f32_result(pI->get_atomic(), old_pair[i],
+                                        operand_pair[i].f32);
+      if (!is_red && !dst.vector_element_is_sink(i)) {
+        ptx_reg_t old_reg;
+        old_reg.f32 = old_pair[i];
+        thread->set_reg(dst.vec_symbol(i), old_reg);
+      }
+    }
+    mem->write(effective_address, sizeof(new_pair), new_pair, thread, pI);
+    return;
+  }
 
   // Copy value pointed to in operand 'a' into register 'd'
   // (i.e. copy src1_data to dst)
@@ -1769,7 +1838,8 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
           data_ready = true;
           break;
         case F32_TYPE:
-          op_result.f32 = data.f32 + src2_data.f32;
+          op_result.f32 =
+              atom_red_f32_result(ATOMIC_ADD, data.f32, src2_data.f32);
           data_ready = true;
           break;
         case F64_TYPE:
@@ -1893,6 +1963,11 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
           op_result.s64 = MY_MIN_I(data.s64, src2_data.s64);
           data_ready = true;
           break;
+        case F32_TYPE:
+          op_result.f32 =
+              atom_red_f32_result(ATOMIC_MIN, data.f32, src2_data.f32);
+          data_ready = true;
+          break;
         default:
           printf(
               "Execution error: type mismatch with instruction\natom.MIN only "
@@ -1920,6 +1995,11 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
           break;
         case S64_TYPE:
           op_result.s64 = MY_MAX_I(data.s64, src2_data.s64);
+          data_ready = true;
+          break;
+        case F32_TYPE:
+          op_result.f32 =
+              atom_red_f32_result(ATOMIC_MAX, data.f32, src2_data.f32);
           data_ready = true;
           break;
         default:
@@ -4239,106 +4319,85 @@ void div_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 //
 // The policy is an opaque 64-bit cache-eviction hint consumed by
 // .L2::cache_hint memory operations, whose eviction behavior the simulator
-// does not model.  Produce a deterministic structured encoding so distinct
-// policies stay distinguishable in traces and stored values, and so tests
-// can decode the form and priorities without claiming hardware bit
-// compatibility:
-//   [63:60] form: 1=fractional, 2=range, 3=range.fabric
-//   [59:56] primary eviction priority code (see evict_code below)
-//   [55:52] secondary eviction priority code (evict_unchanged if absent)
-//   [51:0]  form payload: fraction f32 bits in [51:20] for .fractional;
-//           a 52-bit mix of the address/fabric pair and the primary/total
-//           sizes for the range forms (the full range cannot fit alongside
-//           the header, and no consumer interprets these bits).
+// does not model.  The fractional/range forms use the deterministic
+// simulator-internal encoding in cache_policy_atom.h (magic, kind,
+// primary/secondary eviction priorities including evict_no_allocate, the
+// exact f32 fraction, or a mix of base and sizes) without claiming
+// hardware bit compatibility; out-of-range fractions and sizes fail
+// closed.  An absent secondary priority defaults to
+// .L2::evict_unchanged, and an absent fractional operand defaults to
+// 1.0.  The range.fabric pair [aLe, aOff] is mixed into the range base
+// with a fabric tag so it cannot collide with a plain range base.
 // .cvt passes its opaque CUDA access property through unchanged, matching
 // the PTX contract that the converted policy represents the same property.
 void createpolicy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
-  assert(pI->get_type() == B64_TYPE);
   const unsigned num_operands = pI->get_num_operands();
-  assert(num_operands >= 1 && num_operands <= 4);
-
-  bool fractional = false, range = false, fabric = false, cvt = false;
-  unsigned evict_codes[2] = {0, 0};
-  unsigned evict_count = 0;
-  auto evict_code = [](int option) -> unsigned {
-    switch (option) {
-      case EVICT_UNCHANGED_OPTION: return 1;
-      case EVICT_FIRST_OPTION: return 2;
-      case EVICT_NORMAL_OPTION: return 3;
-      case EVICT_LAST_OPTION: return 4;
-      default: return 0;
-    }
-  };
+  bool fabric = false, cvt = false;
   for (int option : pI->get_options()) {
-    if (option == FRACTIONAL_OPTION) fractional = true;
-    if (option == RANGE_OPTION) range = true;
     if (option == FABRIC_OPTION) fabric = true;
     if (option == CVT_OPTION) cvt = true;
-    if (unsigned code = evict_code(option)) {
-      assert(evict_count < 2 && "createpolicy takes at most two priorities");
-      evict_codes[evict_count++] = code;
-    }
   }
-  assert((fractional ? 1 : 0) + (range ? 1 : 0) + (cvt ? 1 : 0) == 1);
-  assert(!fabric || range);
 
   ptx_reg_t data;
   data.u64 = 0;
   if (cvt) {
-    assert(num_operands == 2);
     data = thread->get_operand_value(pI->src1(), dst, B64_TYPE, thread, 1);
     thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
     return;
   }
 
-  // Secondary priority defaults to .L2::evict_unchanged (code 1).
-  const unsigned primary = evict_count > 0 ? evict_codes[0] : 1;
-  const unsigned secondary = evict_count > 1 ? evict_codes[1] : 1;
-  const uint64_t form = fractional ? 1 : (fabric ? 3 : 2);
-  uint64_t policy = (form << 60) | (uint64_t{primary} << 56) |
-                    (uint64_t{secondary} << 52);
-
-  if (fractional) {
-    // Operand is an optional f32 fraction in (0, 1]; default 1.0.
-    uint32_t fraction_bits = 0x3f800000u;  // 1.0f
+  const unsigned primary = pI->createpolicy_primary();
+  const unsigned secondary =
+      pI->createpolicy_secondary() == 7
+          ? static_cast<unsigned>(flash_gpgpu_sim::evict_priority::unchanged)
+          : pI->createpolicy_secondary();
+  uint64_t bits = 0;
+  bool ok = false;
+  if (pI->createpolicy_kind() == 0) {
+    // Optional f32 fraction in [0, 1]; default 1.0.  A decimal literal
+    // is rounded to the f32 the policy encodes.
+    float fraction = 1.0f;
     if (num_operands == 2) {
       const operand_info &op = pI->src1();
       if (op.is_literal()) {
-        const float fraction =
-            op.get_type() == double_op_t
-                ? static_cast<float>(op.get_literal_value().f64)
-                : op.get_literal_value().f32;
-        memcpy(&fraction_bits, &fraction, sizeof(fraction_bits));
+        if (op.get_type() == double_op_t) {
+          fraction = static_cast<float>(op.get_literal_value().f64);
+        } else if (op.get_type() == float_op_t) {
+          fraction = op.get_literal_value().f32;
+        } else if (op.get_type() == int_t || op.get_type() == unsigned_t) {
+          fraction = static_cast<float>(op.get_literal_value().s64);
+        } else {
+          fail_createpolicy(pI, "fraction operand is not a numeric literal");
+        }
       } else {
-        fraction_bits =
-            thread->get_operand_value(op, dst, F32_TYPE, thread, 1).u32;
+        fraction =
+            thread->get_operand_value(op, dst, F32_TYPE, thread, 1).f32;
       }
-    } else {
-      assert(num_operands == 1);
     }
-    policy |= uint64_t{fraction_bits} << 20;
+    ok = flash_gpgpu_sim::encode_fractional_policy(primary, secondary,
+                                                   fraction, &bits);
   } else {
     // range:      policy, [a], primary-size, total-size
     // range.fabric: policy, [aLe, aOff], primary-size, total-size
-    assert(num_operands == 4);
-    uint64_t mix = 0x9e3779b97f4a7c15ULL;
-    auto mix_in = [&mix](uint64_t value) {
-      mix ^= value + 0x9e3779b97f4a7c15ULL + (mix << 6) + (mix >> 2);
-    };
-    const operand_info &base = pI->src1();
+    const operand_info &base_op = pI->src1();
+    uint64_t base = 0;
     if (fabric) {
       // [aLe, aOff] parses as a double operand (type 4): a fabric logical
       // endpoint id and a 64-bit offset within the fabric handle.  Neither
       // is dereferenced; both identify the primary range.
-      assert(base.get_double_operand_type() == 4 &&
-             "createpolicy.range.fabric expects [aLe, aOff]");
-      mix_in(thread->get_reg(base.vec_symbol(0)).u64);
-      mix_in(thread->get_reg(base.vec_symbol(1)).u64);
+      if (base_op.get_double_operand_type() != 4) {
+        fail_createpolicy(pI, "range.fabric expects [aLe, aOff]");
+      }
+      base = flash_gpgpu_sim::policy_mix(
+                 thread->get_reg(base_op.vec_symbol(0)).u64 ^
+                 0x666162726963ULL /* "fabric" tag */) ^
+             thread->get_reg(base_op.vec_symbol(1)).u64;
     } else {
       // get_operand_value returns the address itself for a [reg]/[symbol]
       // operand; it does not dereference it.
-      mix_in(thread->get_operand_value(base, dst, B64_TYPE, thread, 1).u64);
+      base = thread->get_operand_value(base_op, base_op, B64_TYPE, thread, 1)
+                 .u64;
     }
     uint32_t sizes[2] = {0, 0};
     for (unsigned i = 0; i < 2; ++i) {
@@ -4347,13 +4406,16 @@ void createpolicy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
                      ? static_cast<uint32_t>(op.get_literal_value().u64)
                      : thread->get_operand_value(op, dst, U32_TYPE, thread, 1)
                            .u32;
-      mix_in(sizes[i]);
     }
-    assert(sizes[0] <= sizes[1] &&
-           "createpolicy primary-size must not exceed total-size");
-    policy |= mix & ((uint64_t{1} << 52) - 1);
+    ok = flash_gpgpu_sim::encode_range_policy(primary, secondary, base,
+                                              sizes[0], sizes[1], &bits);
   }
-  data.u64 = policy;
+  if (!ok) {
+    fail_createpolicy(
+        pI, "arguments outside the supported subset (fraction in [0,1], "
+            "or 0 < total-size and primary-size <= total-size)");
+  }
+  data.u64 = bits;
   thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
 }
 
@@ -7106,8 +7168,9 @@ void rcp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // SYNTAX
   // red{.sem}{.scope}.space.operation.type [a], b;
-  // Like atom without the returned old value; the read-modify-write runs
-  // in red_callback when the memory request completes.
+  // Like atom without the returned old value (including the
+  // .noftz/.v2.f32 add/min/max forms); the read-modify-write runs in
+  // red_callback when the memory request completes.
   reject_unsupported_atom_red(pI, true);
   memory_space_t space = pI->get_space();
   normalize_scoped_shared_space(space, pI);

@@ -587,23 +587,30 @@ TEST(CreatepolicyDp4a, PolicyEncodingAndDotProduct) {
   ASSERT_EQ(cudaMemcpy(dots, device_dots, sizeof(dots),
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
-  // Header: [63:60] form, [59:56] primary, [55:52] secondary.
-  // Priority codes: unchanged=1, first=2, normal=3, last=4.
-  EXPECT_EQ(policies[0] >> 60, 1u);            // fractional
-  EXPECT_EQ((policies[0] >> 56) & 0xf, 4u);    // evict_last
-  EXPECT_EQ((policies[0] >> 52) & 0xf, 2u);    // evict_first
-  EXPECT_EQ((policies[0] >> 20) & 0xffffffffu, 0x3f000000u);  // 0.5f bits
-  EXPECT_EQ(policies[1] >> 60, 1u);
-  EXPECT_EQ((policies[1] >> 56) & 0xf, 3u);    // evict_normal
-  EXPECT_EQ((policies[1] >> 52) & 0xf, 1u);    // default unchanged
-  EXPECT_EQ((policies[1] >> 20) & 0xffffffffu, 0x3f800000u);  // 1.0f bits
-  EXPECT_EQ(policies[2] >> 60, 2u);            // range
-  EXPECT_EQ((policies[2] >> 56) & 0xf, 4u);
+  // Encoding (cache_policy_atom.h): [63:60] magic 0xC, [59] kind
+  // (0=fractional, 1=range), [58:56] primary, [55:53] secondary.
+  // Priority codes: normal=0, first=1, last=2, unchanged=3.
+  EXPECT_EQ(policies[0] >> 60, 0xCu);
+  EXPECT_EQ((policies[0] >> 59) & 1u, 0u);     // fractional
+  EXPECT_EQ((policies[0] >> 56) & 0x7u, 2u);   // evict_last
+  EXPECT_EQ((policies[0] >> 53) & 0x7u, 1u);   // evict_first
+  EXPECT_EQ(policies[0] & 0xffffffffu, 0x3f000000u);  // 0.5f bits
+  EXPECT_EQ(policies[1] >> 60, 0xCu);
+  EXPECT_EQ((policies[1] >> 59) & 1u, 0u);
+  EXPECT_EQ((policies[1] >> 56) & 0x7u, 0u);   // evict_normal
+  EXPECT_EQ((policies[1] >> 53) & 0x7u, 3u);   // default unchanged
+  EXPECT_EQ(policies[1] & 0xffffffffu, 0x3f800000u);  // default 1.0f bits
+  EXPECT_EQ(policies[2] >> 60, 0xCu);
+  EXPECT_EQ((policies[2] >> 59) & 1u, 1u);     // range
+  EXPECT_EQ((policies[2] >> 56) & 0x7u, 2u);   // evict_last
+  EXPECT_EQ((policies[2] >> 53) & 0x7u, 3u);   // default unchanged
   EXPECT_NE(policies[2], policies[3]);         // primary size matters
   EXPECT_EQ(policies[4], 0x0123456789abcdefULL);  // cvt passthrough
   if (policies[5] != 0) {
-    EXPECT_EQ(policies[5] >> 60, 3u);          // range.fabric
-    EXPECT_EQ((policies[5] >> 56) & 0xf, 2u);
+    EXPECT_EQ(policies[5] >> 60, 0xCu);
+    EXPECT_EQ((policies[5] >> 59) & 1u, 1u);   // range.fabric
+    EXPECT_EQ((policies[5] >> 56) & 0x7u, 1u);  // evict_first
+    EXPECT_NE(policies[5], policies[2]);       // fabric pair matters
   }
   EXPECT_EQ(dots[0], 30);
   EXPECT_EQ(dots[1], 4538);

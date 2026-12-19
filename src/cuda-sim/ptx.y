@@ -223,6 +223,14 @@ class ptx_recognizer;
 %token SATFINITE_OPTION
 %token RELU_OPTION
 %token FTZ_OPTION
+%token NOFTZ_OPTION
+%token FRACTIONAL_OPTION
+%token RANGE_OPTION
+%token EVICT_NORMAL_OPTION
+%token EVICT_FIRST_OPTION
+%token EVICT_LAST_OPTION
+%token EVICT_UNCHANGED_OPTION
+%token EVICT_NO_ALLOCATE_OPTION
 %token NEG_OPTION
 %token SYNC_OPTION
 %token SHIFTAMT_OPTION
@@ -274,13 +282,7 @@ class ptx_recognizer;
 %token  NOTANUMBER_OPTION
 %token  NORMAL_OPTION
 %token  SUBNORMAL_OPTION
-%token  FRACTIONAL_OPTION
-%token  RANGE_OPTION
 %token  CVT_OPTION
-%token  EVICT_LAST_OPTION
-%token  EVICT_NORMAL_OPTION
-%token  EVICT_FIRST_OPTION
-%token  EVICT_UNCHANGED_OPTION
 %token  TO_OPTION
 %token  CA_OPTION;
 %token  CG_OPTION;
@@ -354,7 +356,6 @@ class ptx_recognizer;
 %token	CLUSTER_OPTION;
 %token	SHARED_CTA_OPTION;
 %token	SHARED_CLUSTER_OPTION;
-%token	NOFTZ_OPTION;
 %token	MULTICAST_CLUSTER_OPTION;
 %token	CLC_MULTICAST_ALL_OPTION;
 %token	CLC_DIM_X_OPTION;
@@ -844,6 +845,14 @@ option: type_spec
 	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
+	| NOFTZ_OPTION { recognizer->add_option(NOFTZ_OPTION); }
+	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
+	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
+	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
+	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
+	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
+	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
+	| EVICT_NO_ALLOCATE_OPTION { recognizer->add_option(EVICT_NO_ALLOCATE_OPTION); }
 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
 	| APPROX_OPTION { recognizer->add_option(APPROX_OPTION); }
 	| FULL_OPTION { recognizer->add_option(FULL_OPTION); }
@@ -858,13 +867,7 @@ option: type_spec
 	| NOTANUMBER_OPTION { recognizer->add_option(NOTANUMBER_OPTION); }
 	| NORMAL_OPTION { recognizer->add_option(NORMAL_OPTION); }
 	| SUBNORMAL_OPTION { recognizer->add_option(SUBNORMAL_OPTION); }
-	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
-	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
 	| CVT_OPTION { recognizer->add_option(CVT_OPTION); }
-	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
-	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
-	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
-	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
 	| atomic_operation_spec ;
 	| TO_OPTION { recognizer->add_option(TO_OPTION); }
 	| HALF_OPTION { recognizer->add_option(HALF_OPTION); }
@@ -935,7 +938,6 @@ option: type_spec
 	| CLUSTER_OPTION { recognizer->add_option(CLUSTER_OPTION); }
 	| SHARED_CTA_OPTION { recognizer->add_option(SHARED_CTA_OPTION); recognizer->add_option(CTA_OPTION); }
 	| SHARED_CLUSTER_OPTION { recognizer->add_option(SHARED_CLUSTER_OPTION); recognizer->add_option(CLUSTER_OPTION); }
-	| NOFTZ_OPTION { recognizer->add_option(NOFTZ_OPTION); }
 	| MULTICAST_CLUSTER_OPTION { recognizer->add_option(MULTICAST_CLUSTER_OPTION); }
 	| CLC_MULTICAST_ALL_OPTION { recognizer->add_option(CLC_MULTICAST_ALL_OPTION); }
 	| CLC_DIM_X_OPTION { recognizer->add_option(CLC_DIM_X_OPTION); }

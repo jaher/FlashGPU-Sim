@@ -1472,6 +1472,10 @@ ptx_instruction::ptx_instruction(
   m_geom_spec = 0;
   m_vector_spec = 0;
   m_atomic_spec = 0;
+  m_noftz = false;
+  m_createpolicy_kind = -1;
+  m_createpolicy_primary = 7;
+  m_createpolicy_secondary = 7;
   m_membar_level = 0;
   m_inst_size = 8;  // bytes
   int rr = 0;
@@ -1809,7 +1813,55 @@ ptx_instruction::ptx_instruction(
         // fence.sc.* : sequential-consistency order; scope is a later option.
         break;
       case FTZ_OPTION:
+        if (opcode == ATOM_OP || opcode == RED_OP) {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** atom/red .ftz is not supported "
+              "(only .noftz forms)\n");
+          fflush(stdout);
+          exit(1);
+        }
         break;
+      case NOFTZ_OPTION:
+        m_noftz = true;
+        break;
+      case FRACTIONAL_OPTION:
+      case RANGE_OPTION: {
+        const int kind = last_ptx_inst_option == RANGE_OPTION ? 1 : 0;
+        if (opcode != CREATEPOLICY_OP || m_createpolicy_kind != -1) {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** .fractional/.range is only valid "
+              "once, on createpolicy\n");
+          fflush(stdout);
+          exit(1);
+        }
+        m_createpolicy_kind = kind;
+        break;
+      }
+      case EVICT_NORMAL_OPTION:
+      case EVICT_FIRST_OPTION:
+      case EVICT_LAST_OPTION:
+      case EVICT_UNCHANGED_OPTION:
+      case EVICT_NO_ALLOCATE_OPTION: {
+        if (opcode != CREATEPOLICY_OP) break;
+        const unsigned priority =
+            last_ptx_inst_option == EVICT_NORMAL_OPTION    ? 0
+            : last_ptx_inst_option == EVICT_FIRST_OPTION   ? 1
+            : last_ptx_inst_option == EVICT_LAST_OPTION    ? 2
+            : last_ptx_inst_option == EVICT_UNCHANGED_OPTION ? 3
+                                                             : 4;
+        if (m_createpolicy_primary == 7) {
+          m_createpolicy_primary = priority;
+        } else if (m_createpolicy_secondary == 7) {
+          m_createpolicy_secondary = priority;
+        } else {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** createpolicy takes at most two "
+              "eviction priorities\n");
+          fflush(stdout);
+          exit(1);
+        }
+        break;
+      }
       case EXIT_OPTION:
         m_exit = true;
         break;
@@ -1825,13 +1877,7 @@ ptx_instruction::ptx_instruction(
       case NOTANUMBER_OPTION:
       case NORMAL_OPTION:
       case SUBNORMAL_OPTION:
-      case FRACTIONAL_OPTION:
-      case RANGE_OPTION:
       case CVT_OPTION:
-      case EVICT_LAST_OPTION:
-      case EVICT_NORMAL_OPTION:
-      case EVICT_FIRST_OPTION:
-      case EVICT_UNCHANGED_OPTION:
         // Interpreted from get_options() by the executing instruction.
         break;
       case NEG_OPTION:
@@ -1925,7 +1971,6 @@ ptx_instruction::ptx_instruction(
       case CLUSTER_OPTION:
       case SHARED_CTA_OPTION:
       case SHARED_CLUSTER_OPTION:
-      case NOFTZ_OPTION:
       case MULTICAST_CLUSTER_OPTION:
       case CLC_MULTICAST_ALL_OPTION:
       case CLC_DIM_X_OPTION:
@@ -2019,6 +2064,65 @@ ptx_instruction::ptx_instruction(
     }
   }
   m_scalar_type = scalar_type;
+
+  // Fail closed outside the supported createpolicy / atom / red subset
+  // instead of silently dropping a modifier that changes semantics.
+  {
+    auto reject = [&](const char *what) {
+      printf("GPGPU-Sim PTX: ERROR ** unsupported %s\n", what);
+      fflush(stdout);
+      exit(1);
+    };
+    const int scalar = m_scalar_type.empty() ? -1 : m_scalar_type.front();
+    const auto has_option = [this](int option) {
+      return std::find(m_options.begin(), m_options.end(), option) !=
+             m_options.end();
+    };
+    if (opcode == CREATEPOLICY_OP) {
+      // .fractional/.range[.fabric] carry eviction priorities; .cvt
+      // converts an opaque access property and carries none.  The
+      // fractional form's fraction operand is optional (default 1.0).
+      const bool cvt = has_option(CVT_OPTION);
+      if (scalar != B64_TYPE || m_noftz || m_vector_spec != 0 ||
+          (cvt && (m_createpolicy_kind >= 0 ||
+                   m_createpolicy_primary != 7)) ||
+          (!cvt && (m_createpolicy_kind < 0 ||
+                    m_createpolicy_primary == 7)) ||
+          (has_option(FABRIC_OPTION) && m_createpolicy_kind != 1)) {
+        reject("createpolicy form (need .fractional/.range with an "
+               ".L2::evict_* priority, or .cvt, and .b64)");
+      }
+      const size_t operands = m_operands.size();
+      const bool count_ok = cvt ? operands == 2
+                                : m_createpolicy_kind == 0
+                                      ? (operands == 1 || operands == 2)
+                                      : operands == 4;
+      if (!count_ok) {
+        reject("createpolicy operand count");
+      }
+    }
+    if (m_noftz && opcode != ATOM_OP && opcode != RED_OP) {
+      reject(".noftz outside atom/red");
+    }
+    if (opcode == ATOM_OP || opcode == RED_OP) {
+      const bool f32_rmw = scalar == F32_TYPE &&
+                           (m_atomic_spec == ATOMIC_ADD ||
+                            m_atomic_spec == ATOMIC_MIN ||
+                            m_atomic_spec == ATOMIC_MAX);
+      const bool packed_add =
+          m_atomic_spec == ATOMIC_ADD &&
+          (scalar == F16_TYPE || scalar == BF16_TYPE ||
+           scalar == F16X2_TYPE || scalar == BF16X2_TYPE);
+      if (m_noftz && !f32_rmw && !packed_add) {
+        reject("atom/red .noftz form (only f32 add/min/max and "
+               "f16/bf16/f16x2/bf16x2 add)");
+      }
+      if (m_vector_spec != 0 &&
+          !(m_vector_spec == V2_TYPE && f32_rmw)) {
+        reject("vector atom/red form (only .v2.f32 add/min/max)");
+      }
+    }
+  }
 
   /**
    * TMA instructions has no scalar type. Make it b64 by default.
