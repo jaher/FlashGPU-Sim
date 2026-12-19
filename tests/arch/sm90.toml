@@ -70,6 +70,7 @@ sources = [
   "integration/tma_store_test.cu",
   "integration/sm100_coverage_ws_cvt_tma_test.cu",
   "tma/tma_im2col_createpolicy_test.cu",
+  "tma/tma_interleave_swizzle_test.cu",
 
   # SM90 correctness groups.
   "barrier/named_barrier_test.cu",

@@ -74,6 +74,7 @@ sources = [
   # SM100 simulator TMA integration tests.
   "tma/tma_test.cu",
   "tma/tma_im2col_createpolicy_test.cu",
+  "tma/tma_interleave_swizzle_test.cu",
 
   # SM100 FP8 warp-level MMA integration tests.
   "mma/mma_fp8_test.cu",
@@ -107,4 +108,5 @@ sources = [
   "unit/tcgen05_timing_test.cc",
   "unit/tcgen05_narrow_mma_test.cc",
   "unit/tcgen05_sparse_cta2_test.cc",
+  "unit/tma_layout_test.cc",
 ]
