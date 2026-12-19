@@ -7963,6 +7963,18 @@ CUresult CUDAAPI cuDevicePrimaryCtxReset(CUdevice dev) {
   return CUDA_SUCCESS;
 }
 
+// Versioned entry points the CUDA headers redirect to.
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+  return cuDevicePrimaryCtxRelease(dev);
+}
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+  return cuDevicePrimaryCtxReset(dev);
+}
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxSetFlags_v2(CUdevice dev,
+                                                          unsigned int flags) {
+  return cuDevicePrimaryCtxSetFlags(dev, flags);
+}
+
 #endif /* CUDART_VERSION >= 7000 */
 
 #if CUDART_VERSION >= 3020
