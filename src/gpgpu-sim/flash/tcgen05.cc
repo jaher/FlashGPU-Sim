@@ -44,6 +44,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <list>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <vector>
 
 class ptx_recognizer;
@@ -163,6 +166,66 @@ bool tcgen05_has_option(const ptx_instruction *pI, int option) {
        ++i) {
     if (*i == option)
       return true;
+  }
+  return false;
+}
+
+// Collector-buffer state for tcgen05.mma / tcgen05.mma.ws.  The PTX
+// collector qualifier lets a sequence of MMAs reuse the A matrix
+// (activation-stationary form) or the B matrix (.ws weight-stationary
+// form) from one of four collector buffers instead of re-reading shared
+// memory: ::fill loads the buffer, ::use/::lastuse read the matrix from
+// the buffer (the descriptor operand is then not dereferenced), and
+// ::discard invalidates it.  Entries are keyed by TMEM scope and cleared
+// on alloc/dealloc so a stale fill cannot leak across allocation epochs.
+struct tcgen05_collector_key_t {
+  unsigned sm_id;
+  unsigned cta_id;
+  unsigned cta_group;
+  bool is_b;
+  unsigned buffer;
+  bool operator<(const tcgen05_collector_key_t &o) const {
+    return std::tie(sm_id, cta_id, cta_group, is_b, buffer) <
+           std::tie(o.sm_id, o.cta_id, o.cta_group, o.is_b, o.buffer);
+  }
+};
+static std::map<tcgen05_collector_key_t, std::vector<uint16_t>>
+    g_tcgen05_collectors;
+static std::mutex g_tcgen05_collector_mutex;
+
+static void
+tcgen05_clear_collectors(const flash_gpgpu_sim::tcgen05_tmem_scope_t &scope) {
+  std::lock_guard<std::mutex> lock(g_tcgen05_collector_mutex);
+  for (auto it = g_tcgen05_collectors.begin();
+       it != g_tcgen05_collectors.end();) {
+    if (it->first.sm_id == scope.sm_id && it->first.cta_id == scope.cta_id &&
+        it->first.cta_group == scope.cta_group)
+      it = g_tcgen05_collectors.erase(it);
+    else
+      ++it;
+  }
+}
+
+enum tcgen05_collector_op_t {
+  TCGEN05_COLLECTOR_FILL = 0,
+  TCGEN05_COLLECTOR_USE = 1,
+  TCGEN05_COLLECTOR_LASTUSE = 2,
+  TCGEN05_COLLECTOR_DISCARD = 3,
+};
+
+// Returns true and fills is_b/buffer/op when a .collector::xN::op
+// qualifier is present (encoded by the lexer as 10000 + 16*is_b +
+// 4*buffer + op).
+static bool tcgen05_collector_qualifier(const ptx_instruction *pI, bool *is_b,
+                                        unsigned *buffer, unsigned *op) {
+  for (int option : pI->get_options()) {
+    if (option >= 10000 && option < 10032) {
+      int code = option - 10000;
+      *is_b = code >= 16;
+      *buffer = (code % 16) / 4;
+      *op = code % 4;
+      return true;
+    }
   }
   return false;
 }
@@ -393,6 +456,24 @@ static bool tcgen05_read_enable_input_d(const operand_info &op,
   return value.u32 != 0;
 }
 
+// #121's linearized shared-memory read for tcgen05.mma.ws/.collector
+// forms: elements are taken contiguously from the descriptor start
+// address (no swizzle/LBO/SBO/transpose modeling), matching the layout
+// model those forms and their collector buffers were built and tested
+// against.  Plain tcgen05.mma uses tcgen05_read_shared_f16_matrix below.
+static std::vector<uint16_t> tcgen05_read_shared_f16_linearized(
+    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t nelem,
+    ptx_thread_info *thread) {
+  assert(!desc.leading_dimension_absolute &&
+         "TCGen05 MMA absolute leading-dimension mode is not implemented");
+  std::vector<uint16_t> values(nelem, 0);
+  for (uint32_t i = 0; i < nelem; ++i) {
+    thread->m_shared_mem->read(desc.start_address + i * sizeof(uint16_t),
+                               sizeof(uint16_t), &values[i]);
+  }
+  return values;
+}
+
 // Gather an (mn_dim x k_dim) f16/bf16 operand from shared memory through
 // its matrix descriptor, honoring the canonical layout (swizzle mode,
 // LBO/SBO, major-ness). Values are returned in the indexing
@@ -611,6 +692,7 @@ void handle_tcgen05_alloc_inst(const ptx_instruction *pI,
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
+  tcgen05_clear_collectors(scope);
   uint32_t base = manager.alloc(scope, ncols);
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
@@ -643,6 +725,7 @@ void handle_tcgen05_dealloc_inst(const ptx_instruction *pI,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
                       scope.cta_group, base, ncols);
   }
+  tcgen05_clear_collectors(scope);
   manager.dealloc(scope, base, ncols);
 }
 
@@ -665,8 +748,28 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   unsigned kind_count = 0;
   const flash_gpgpu_sim::tcgen05_mma_kind_t kind =
       tcgen05_mma_kind(pI, &kind_count);
+  if (tcgen05_has_option(pI, TCGEN05_KIND_TI16_OPTION))
+    tcgen05_fatal(pI, "tcgen05.mma kind::ti16 is PTX ISA 9.4 / sm_107f "
+                      "and is not implemented");
   if (kind_count != 1)
     tcgen05_fatal(pI, "tcgen05.mma needs exactly one .kind qualifier");
+  const bool is_ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
+  bool collector_is_b = is_ws;
+  unsigned collector_buffer = 0;
+  unsigned collector_op = TCGEN05_COLLECTOR_DISCARD;
+  const bool has_collector = tcgen05_collector_qualifier(
+      pI, &collector_is_b, &collector_buffer, &collector_op);
+  if (has_collector && collector_is_b != is_ws) {
+    fprintf(stderr,
+            "GPGPU-Sim: tcgen05.mma%s collector must target matrix %s: "
+            "%s\n",
+            is_ws ? ".ws" : "", is_ws ? "B" : "A", pI->to_string().c_str());
+    abort();
+  }
+  if ((is_ws || has_collector) &&
+      kind != flash_gpgpu_sim::TCGEN05_MMA_KIND_F16)
+    tcgen05_fatal(pI, "tcgen05.mma.ws/.collector is only implemented "
+                      "for kind::f16");
   const bool block_scaled = tcgen05_is_block_scaled(kind);
   if (block_scaled) {
     assert(tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) &&
@@ -713,6 +816,17 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   }
   const operand_info &enable_input_d_op =
       pI->operand_lookup(enable_input_d_operand);
+  if (pI->get_num_operands() > enable_input_d_operand + 1) {
+    uint64_t zcm =
+        tcgen05_read_u64_operand(pI, thread, enable_input_d_operand + 1).u64;
+    if (zcm != 0) {
+      fprintf(stderr,
+              "GPGPU-Sim: tcgen05.mma zero-column-mask descriptor is "
+              "not implemented: %s\n",
+              pI->to_string().c_str());
+      abort();
+    }
+  }
 
   uint32_t d_address = tcgen05_eval_address(d_tmem, thread);
   uint32_t a_tmem_address =
@@ -769,6 +883,89 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
       flash_gpgpu_sim::tcgen05_decode_shared_descriptor(b_desc_value);
   bool enable_input_d = tcgen05_read_enable_input_d(enable_input_d_op, thread);
 
+  // f16 operands, resolved through the collector buffer when the
+  // qualifier targets them (see resolve_collector below); the narrow /
+  // block-scaled kinds gather their operands in their branch further down.
+  std::vector<uint16_t> a_values;
+  std::vector<uint16_t> b_values;
+  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
+    // .ws/.collector forms keep #121's linearized shared-memory layout
+    // model; plain tcgen05.mma uses the canonical descriptor layout
+    // (swizzle/LBO/SBO/transpose) via tcgen05_read_shared_f16_matrix.
+    const bool linearized = is_ws || has_collector;
+    // Resolve one multiplicand through its collector buffer when the
+    // qualifier targets it.  ::use/::lastuse must not dereference the
+    // descriptor: the matrix comes from the earlier ::fill.
+    auto resolve_collector = [&](bool target_is_b, uint32_t expected,
+                                 const std::vector<uint16_t> &from_memory,
+                                 bool have_from_memory) {
+      tcgen05_collector_key_t key{scope.sm_id, scope.cta_id, scope.cta_group,
+                                  target_is_b, collector_buffer};
+      std::lock_guard<std::mutex> lock(g_tcgen05_collector_mutex);
+      if (collector_op == TCGEN05_COLLECTOR_FILL) {
+        assert(have_from_memory);
+        g_tcgen05_collectors[key] = from_memory;
+        return from_memory;
+      }
+      if (collector_op == TCGEN05_COLLECTOR_USE ||
+          collector_op == TCGEN05_COLLECTOR_LASTUSE) {
+        auto it = g_tcgen05_collectors.find(key);
+        if (it == g_tcgen05_collectors.end() || it->second.size() != expected) {
+          fprintf(stderr,
+                  "GPGPU-Sim: tcgen05.mma%s collector::%c%u::%s without a "
+                  "valid prior fill of matching shape\n",
+                  is_ws ? ".ws" : "", target_is_b ? 'b' : 'a', collector_buffer,
+                  collector_op == TCGEN05_COLLECTOR_USE ? "use" : "lastuse");
+          abort();
+        }
+        std::vector<uint16_t> values = it->second;
+        if (collector_op == TCGEN05_COLLECTOR_LASTUSE)
+          g_tcgen05_collectors.erase(it);
+        return values;
+      }
+      g_tcgen05_collectors.erase(key); // ::discard (also the default)
+      assert(have_from_memory);
+      return from_memory;
+    };
+    const bool collector_on_a = !is_ws;
+    const bool collector_use_a =
+        collector_on_a && (collector_op == TCGEN05_COLLECTOR_USE ||
+                           collector_op == TCGEN05_COLLECTOR_LASTUSE);
+    const bool collector_use_b =
+        is_ws && (collector_op == TCGEN05_COLLECTOR_USE ||
+                  collector_op == TCGEN05_COLLECTOR_LASTUSE);
+
+    if (!collector_use_a) {
+      if (a_desc_op.is_memory_operand()) {
+        a_values = manager.read_matrix_packed_u16(scope, a_tmem_address,
+                                                  mma_desc.m, mma_desc.k);
+      } else {
+        flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
+            flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
+        a_values = linearized
+                       ? tcgen05_read_shared_f16_linearized(
+                             a_desc, mma_desc.m * mma_desc.k, thread)
+                       : tcgen05_read_shared_f16_matrix(
+                             a_desc, mma_desc.m, mma_desc.k,
+                             mma_desc.transpose_a,
+                             /*vector_k_first=*/mma_desc.transpose_a, thread);
+      }
+    }
+    if (collector_on_a)
+      a_values = resolve_collector(false, mma_desc.m * mma_desc.k, a_values,
+                                   !collector_use_a);
+    if (!collector_use_b)
+      b_values = linearized
+                     ? tcgen05_read_shared_f16_linearized(
+                           b_desc, mma_desc.k * mma_desc.n, thread)
+                     : tcgen05_read_shared_f16_matrix(
+                           b_desc, mma_desc.n, mma_desc.k, mma_desc.transpose_b,
+                           /*vector_k_first=*/!mma_desc.transpose_b, thread);
+    if (is_ws)
+      b_values = resolve_collector(true, mma_desc.k * mma_desc.n, b_values,
+                                   !collector_use_b);
+
+  }
   std::vector<uint32_t> input_d;
   if (enable_input_d) {
     input_d =
@@ -777,20 +974,6 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
 
   std::vector<uint32_t> output;
   if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-    std::vector<uint16_t> a_values;
-    if (a_desc_op.is_memory_operand()) {
-      a_values = manager.read_matrix_packed_u16(scope, a_tmem_address,
-                                                mma_desc.m, mma_desc.k);
-    } else {
-      flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
-          flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-      a_values = tcgen05_read_shared_f16_matrix(
-          a_desc, mma_desc.m, mma_desc.k, mma_desc.transpose_a,
-          /*vector_k_first=*/mma_desc.transpose_a, thread);
-    }
-    std::vector<uint16_t> b_values = tcgen05_read_shared_f16_matrix(
-        b_desc, mma_desc.n, mma_desc.k, mma_desc.transpose_b,
-        /*vector_k_first=*/!mma_desc.transpose_b, thread);
     output = flash_gpgpu_sim::tcgen05_mma_f16_compute_words(
         mma_desc, a_values, b_values, input_d, enable_input_d);
   } else {
@@ -1052,7 +1235,25 @@ void handle_tcgen05_shift_inst(const ptx_instruction *pI,
     return;
   tcgen05_assert_cta_group1(pI);
   assert(pI->get_num_operands() >= 1);
-  (void)thread;
+  // tcgen05.shift.cta_group::1.down [taddr]: shift the 32-byte element of
+  // each of the warp's 32 TMEM rows down by one row.  The last row's
+  // element is discarded and the first row is zero-filled (PTX leaves
+  // the vacated row unspecified).  32 bytes = 8 TMEM columns.
+  uint32_t address = static_cast<uint32_t>(
+      tcgen05_eval_address(pI->operand_lookup(0), thread));
+  flash_gpgpu_sim::tcgen05_tmem_address_t decoded =
+      flash_gpgpu_sim::tcgen05_decode_tmem_address(address);
+  assert(decoded.lane % 32 == 0 &&
+         "tcgen05.shift taddr lane must be aligned to 32");
+  flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
+      thread->get_gpu()->get_tcgen05_tmem_manager();
+  flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
+  std::vector<uint32_t> rows = manager.read_matrix_words(scope, address, 32, 8);
+  std::vector<uint32_t> shifted(32 * 8, 0);
+  for (uint32_t row = 1; row < 32; ++row)
+    for (uint32_t col = 0; col < 8; ++col)
+      shifted[row * 8 + col] = rows[(row - 1) * 8 + col];
+  manager.write_matrix_words(scope, address, shifted, 32, 8);
 }
 
 void handle_tcgen05_fence_inst(const ptx_instruction *pI,
