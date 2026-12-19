@@ -483,7 +483,9 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.sync TC; return SYNC_OPTION;
 \.shiftamt TC; return SHIFTAMT_OPTION;
+\.arrive_drop TC; return ARRIVE_DROP_OPTION;
 \.arrive TC; return ARRIVE_OPTION;
+\.noComplete TC; return NOCOMPLETE_OPTION;
 \.noinc TC; return NOINC_OPTION;
 \.expect_tx TC; return EXPECT_TX_OPTION;
 \.complete_tx TC; return COMPLETE_TX_OPTION;
@@ -555,6 +557,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.before_thread_sync TC; return TCGEN05_BEFORE_THREAD_SYNC_OPTION;
 \.after_thread_sync TC; return TCGEN05_AFTER_THREAD_SYNC_OPTION;
 \.try_wait TC; return TRY_WAIT_OPTION;
+\.test_wait TC; return TEST_WAIT_OPTION;
 \.wait TC; return WAIT_OPTION;
 \.parity TC; return PARITY_OPTION;
 \.mbarrier_init TC; return MBARRIER_INIT_OPTION;
