@@ -7171,7 +7171,6 @@ kernel_info_t *cuda_runtime_api::gpgpu_cuda_ptx_sim_init_grid(
 //***extra api for pytorch***
 
 
-}  // extern "C" (driver helpers are C++)
 // ---- Driver-API state for contexts, VM, multicast, external memory and
 // green contexts.  The simulator has one device; everything below models
 // the documented driver semantics on top of it (see vm_memory.h for the
@@ -10983,7 +10982,19 @@ __host__ cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitchedDevPtr,
 }
 
 #ifdef __linux__
-#include <sys/memfd.h>
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+static int flash_memfd_create(const char *name, unsigned flags) {
+#ifdef SYS_memfd_create
+  return (int)syscall(SYS_memfd_create, name, flags);
+#else
+  (void)name; (void)flags;
+  return -1;
+#endif
+}
+#define memfd_create flash_memfd_create
 #endif
 
 // ---- Virtual memory management, multicast, external memory/semaphore,
@@ -11515,7 +11526,7 @@ CUresult CUDAAPI cuSignalExternalSemaphoresAsync(
     if (!sem || sem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
     if (paramsArray[i].flags != 0) return CUDA_ERROR_INVALID_VALUE;
     std::lock_guard<std::mutex> lock(sem->mutex);
-    sem->value = std::max(sem->value, paramsArray[i].params.fence.value);
+    sem->value = std::max<uint64_t>(sem->value, paramsArray[i].params.fence.value);
     sem->cv.notify_all();
   }
   return CUDA_SUCCESS;
