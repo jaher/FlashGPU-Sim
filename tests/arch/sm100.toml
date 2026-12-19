@@ -59,6 +59,7 @@ sources = [
   "integration/ptx_mbarrier_test_wait_test.cu",
   "integration/ptx_mad_test.cu",
   "integration/ptx_scalar_catalog_test.cu",
+  "integration/ptx_cache_hint_test.cu",
   "integration/tma_cluster_unicast_test.cu",
   "integration/tensor_coordinate_literal_test.cu",
   "integration/tma_multicast_mask_test.cu",

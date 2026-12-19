@@ -765,6 +765,7 @@ void ptx_instruction::set_fp_or_int_archop() {
       (m_opcode == WGMMA_FENCE_OP) ||
       (m_opcode == WGMMA_COMMIT_GROUP_OP) || (m_opcode == WGMMA_WAIT_GROUP_OP) ||
       (m_opcode == SETMAXNREG_OP) || (m_opcode == PMEVENT_OP) ||
+      (m_opcode == DISCARD_OP) ||
       (m_opcode == PREFETCH_OP) ||
       (m_opcode == PREFETCHU_OP) ||
       (m_opcode == TCGEN05_ALLOC_OP) || (m_opcode == TCGEN05_DEALLOC_OP) ||
@@ -808,6 +809,7 @@ void ptx_instruction::set_mul_div_or_other_archop() {
       (m_opcode != WGMMA_FENCE_OP) &&
       (m_opcode != WGMMA_COMMIT_GROUP_OP) && (m_opcode != WGMMA_WAIT_GROUP_OP) &&
       (m_opcode != SETMAXNREG_OP) && (m_opcode != PMEVENT_OP) &&
+      (m_opcode != DISCARD_OP) &&
       (m_opcode != PREFETCH_OP) &&
       (m_opcode != PREFETCHU_OP) &&
       (m_opcode != TCGEN05_ALLOC_OP) && (m_opcode != TCGEN05_DEALLOC_OP) &&
