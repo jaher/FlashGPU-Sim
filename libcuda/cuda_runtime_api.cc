@@ -105,6 +105,8 @@
 #include <mutex>
 #include <assert.h>
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include "ptx_image_select.h"
 #include <elf.h>
 #include <stdarg.h>
@@ -119,6 +121,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <random>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -410,6 +413,425 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
     const struct cudaMemcpy3DParms *p);
 
 #include "cuda_graph.inc"
+
+// ---------------------------------------------------------------------------
+// CUDA IPC and stream memory attachment.
+//
+// The simulator keeps all device state (functional memory, events, streams)
+// inside one host process, so an IPC handle can only be opened by the process
+// that exported it. Handles therefore carry the exporting pid and a random
+// per-process nonce: opening a handle in another process (including a forked
+// child, whose simulator state is a diverging copy) fails closed with an
+// explicit error instead of aliasing an unrelated simulated address. Within
+// the exporting process an opened memory handle aliases the original
+// allocation in the single simulated address space, and an opened event
+// handle shares the exported event's completion state. Corrupt, stale
+// (freed/destroyed), and wrong-kind handles are rejected by magic, checksum,
+// and registry checks; no path fabricates a pointer or event.
+// ---------------------------------------------------------------------------
+namespace {
+
+enum class IpcStatus { kOk, kInvalidValue, kInvalidHandle, kForeignProcess };
+
+constexpr uint32_t kIpcHandleVersion = 1;
+constexpr uint32_t kIpcKindMem = 1;
+constexpr uint32_t kIpcKindEvent = 2;
+// CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS / cudaIpcMemLazyEnablePeerAccess. The
+// simulator has one device, so peer access is trivially satisfied; any other
+// flag bit is rejected rather than ignored.
+constexpr unsigned kIpcMemLazyEnablePeerAccess = 0x1;
+// CU_MEM_ATTACH_* / cudaMemAttach*.
+constexpr unsigned kMemAttachGlobal = 0x1;
+constexpr unsigned kMemAttachHost = 0x2;
+constexpr unsigned kMemAttachSingle = 0x4;
+
+// Exactly fills the 64-byte opaque CUDA IPC handle.
+struct IpcHandlePayload {
+  char magic[8];
+  uint32_t version;
+  uint32_t kind;
+  uint64_t pid;
+  uint64_t nonce;
+  uint64_t id;    // allocation id (mem) or event uid (event)
+  uint64_t base;  // allocation base (mem); 0 for events
+  uint64_t size;  // allocation size (mem); 0 for events
+  uint64_t checksum;
+};
+static_assert(sizeof(IpcHandlePayload) == 64,
+              "IPC payload must fill the 64-byte CUDA IPC handle");
+
+uint64_t ipc_process_nonce() {
+  static const uint64_t nonce = [] {
+    uint64_t value = 0;
+    std::random_device random;
+    value = (static_cast<uint64_t>(random()) << 32) | random();
+    value ^= static_cast<uint64_t>(getpid()) * 0x9e3779b97f4a7c15ull;
+    value ^= static_cast<uint64_t>(time(nullptr)) << 17;
+    value ^= reinterpret_cast<uintptr_t>(&value);
+    return value != 0 ? value : 0x9e3779b97f4a7c15ull;
+  }();
+  return nonce;
+}
+
+uint64_t ipc_checksum(const IpcHandlePayload &payload) {
+  const unsigned char *bytes =
+      reinterpret_cast<const unsigned char *>(&payload);
+  const size_t covered = offsetof(IpcHandlePayload, checksum);
+  uint64_t hash = 1469598103934665603ull;  // FNV-1a offset basis
+  for (size_t i = 0; i < covered; i++) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ull;  // FNV prime
+  }
+  return hash;
+}
+
+void ipc_encode_handle(uint32_t kind, uint64_t id, uint64_t base,
+                       uint64_t size, void *handle_out) {
+  IpcHandlePayload payload{};
+  memcpy(payload.magic, "FGPUIPC1", sizeof(payload.magic));
+  payload.version = kIpcHandleVersion;
+  payload.kind = kind;
+  payload.pid = static_cast<uint64_t>(getpid());
+  payload.nonce = ipc_process_nonce();
+  payload.id = id;
+  payload.base = base;
+  payload.size = size;
+  payload.checksum = ipc_checksum(payload);
+  memcpy(handle_out, &payload, sizeof(payload));
+}
+
+IpcStatus ipc_decode_handle(const void *handle, uint32_t expected_kind,
+                            IpcHandlePayload *payload_out) {
+  if (handle == nullptr || payload_out == nullptr)
+    return IpcStatus::kInvalidValue;
+  IpcHandlePayload payload;
+  memcpy(&payload, handle, sizeof(payload));
+  if (memcmp(payload.magic, "FGPUIPC1", sizeof(payload.magic)) != 0 ||
+      payload.version != kIpcHandleVersion || payload.kind != expected_kind ||
+      payload.checksum != ipc_checksum(payload))
+    return IpcStatus::kInvalidHandle;
+  if (payload.pid != static_cast<uint64_t>(getpid()) ||
+      payload.nonce != ipc_process_nonce())
+    return IpcStatus::kForeignProcess;
+  *payload_out = payload;
+  return IpcStatus::kOk;
+}
+
+cudaError_t ipc_runtime_error(IpcStatus status) {
+  switch (status) {
+    case IpcStatus::kOk:
+      return cudaSuccess;
+    case IpcStatus::kInvalidValue:
+      return cudaErrorInvalidValue;
+    case IpcStatus::kInvalidHandle:
+      return cudaErrorInvalidResourceHandle;
+    case IpcStatus::kForeignProcess:
+      // Cross-process simulator state is not shared; say so explicitly.
+      return cudaErrorNotSupported;
+  }
+  return cudaErrorUnknown;
+}
+
+CUresult ipc_driver_error(IpcStatus status) {
+  switch (status) {
+    case IpcStatus::kOk:
+      return CUDA_SUCCESS;
+    case IpcStatus::kInvalidValue:
+      return CUDA_ERROR_INVALID_VALUE;
+    case IpcStatus::kInvalidHandle:
+      return CUDA_ERROR_INVALID_HANDLE;
+    case IpcStatus::kForeignProcess:
+      return CUDA_ERROR_MAP_FAILED;
+  }
+  return CUDA_ERROR_UNKNOWN;
+}
+
+// --- Allocation registry ----------------------------------------------------
+// Tracks cudaMalloc/cuMemAlloc (and pitch) allocations so IPC export can
+// distinguish a live allocation base from an interior, host, freed, or
+// fabricated pointer, and so stream attachment can reject device-only
+// memory. The bump allocator never reuses addresses, but each registration
+// still gets a fresh id so a handle minted for an earlier allocation at the
+// same address cannot open a later one.
+struct AllocationRecord {
+  uint64_t id = 0;
+  size_t size = 0;
+  bool managed = false;
+  bool live = false;
+  unsigned ipc_opens = 0;
+};
+
+std::mutex g_ipc_mutex;
+std::map<uintptr_t, AllocationRecord> g_allocations;
+uint64_t g_next_allocation_id = 0;
+std::set<CUstream_st *> g_registered_streams;
+
+struct AttachRecord {
+  size_t length = 0;
+  unsigned flags = 0;
+  unsigned stream_uid = 0;
+};
+std::map<uintptr_t, AttachRecord> g_attachments;
+
+void register_allocation(void *ptr, size_t size, bool managed = false) {
+  if (ptr == nullptr) return;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  AllocationRecord record;
+  record.id = ++g_next_allocation_id;
+  record.size = size;
+  record.managed = managed;
+  record.live = true;
+  g_allocations[reinterpret_cast<uintptr_t>(ptr)] = record;
+}
+
+// Caller must hold g_ipc_mutex. Finds the allocation containing ptr, if any.
+bool find_allocation_locked(uintptr_t ptr, uintptr_t *base_out,
+                            AllocationRecord **record_out) {
+  auto it = g_allocations.upper_bound(ptr);
+  if (it == g_allocations.begin()) return false;
+  --it;
+  if (ptr - it->first >= it->second.size && ptr != it->first) return false;
+  // A zero-size allocation contains only its base, which export rejects.
+  if (base_out != nullptr) *base_out = it->first;
+  if (record_out != nullptr) *record_out = &it->second;
+  return true;
+}
+
+enum class FreeStatus { kFreed, kUntracked, kAlreadyFreed, kIpcMappingOpen };
+
+FreeStatus free_allocation(void *ptr) {
+  if (ptr == nullptr) return FreeStatus::kUntracked;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  auto it = g_allocations.find(reinterpret_cast<uintptr_t>(ptr));
+  if (it == g_allocations.end()) return FreeStatus::kUntracked;
+  if (!it->second.live) return FreeStatus::kAlreadyFreed;
+  if (it->second.ipc_opens > 0) return FreeStatus::kIpcMappingOpen;
+  it->second.live = false;
+  g_attachments.erase(reinterpret_cast<uintptr_t>(ptr));
+  return FreeStatus::kFreed;
+}
+
+// Live tracked allocation containing ptr (device or managed), if any.
+bool allocation_range(const void *ptr, uintptr_t *base_out, size_t *size_out) {
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  uintptr_t base = 0;
+  AllocationRecord *record = nullptr;
+  if (!find_allocation_locked(reinterpret_cast<uintptr_t>(ptr), &base,
+                              &record) ||
+      !record->live)
+    return false;
+  if (base_out != nullptr) *base_out = base;
+  if (size_out != nullptr) *size_out = record->size;
+  return true;
+}
+
+IpcStatus ipc_export_mem(void *ptr, void *handle_out) {
+  if (handle_out == nullptr || ptr == nullptr)
+    return IpcStatus::kInvalidValue;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  auto it = g_allocations.find(reinterpret_cast<uintptr_t>(ptr));
+  if (it == g_allocations.end() || !it->second.live ||
+      it->second.managed || it->second.size == 0)
+    return IpcStatus::kInvalidHandle;
+  ipc_encode_handle(kIpcKindMem, it->second.id,
+                    reinterpret_cast<uintptr_t>(ptr), it->second.size,
+                    handle_out);
+  return IpcStatus::kOk;
+}
+
+IpcStatus ipc_open_mem(const void *handle, unsigned flags, void **ptr_out) {
+  if (ptr_out == nullptr) return IpcStatus::kInvalidValue;
+  *ptr_out = nullptr;
+  if ((flags & ~kIpcMemLazyEnablePeerAccess) != 0)
+    return IpcStatus::kInvalidValue;
+  IpcHandlePayload payload;
+  const IpcStatus status = ipc_decode_handle(handle, kIpcKindMem, &payload);
+  if (status != IpcStatus::kOk) return status;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  auto it = g_allocations.find(static_cast<uintptr_t>(payload.base));
+  if (it == g_allocations.end() || !it->second.live ||
+      it->second.id != payload.id || it->second.size != payload.size)
+    return IpcStatus::kInvalidHandle;
+  it->second.ipc_opens++;
+  // Single simulated address space: the mapping aliases the allocation.
+  *ptr_out = reinterpret_cast<void *>(static_cast<uintptr_t>(payload.base));
+  return IpcStatus::kOk;
+}
+
+IpcStatus ipc_close_mem(void *ptr) {
+  if (ptr == nullptr) return IpcStatus::kInvalidValue;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  auto it = g_allocations.find(reinterpret_cast<uintptr_t>(ptr));
+  if (it == g_allocations.end() || it->second.ipc_opens == 0)
+    return IpcStatus::kInvalidHandle;
+  it->second.ipc_opens--;
+  return IpcStatus::kOk;
+}
+
+// --- Events -----------------------------------------------------------------
+// Pointer-identity lookup: never dereference a caller-supplied event or
+// stream pointer before proving this process created it.
+CUevent_st *find_event_by_pointer(const void *event) {
+  if (event == nullptr) return nullptr;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  for (const auto &entry : g_timer_events) {
+    if (static_cast<const void *>(entry.second) == event) return entry.second;
+  }
+  return nullptr;
+}
+
+IpcStatus create_tracked_event(unsigned flags, CUevent_st **event_out) {
+  if (event_out == nullptr) return IpcStatus::kInvalidValue;
+  *event_out = nullptr;
+  constexpr unsigned kKnown = CUevent_st::kBlockingSync |
+                              CUevent_st::kDisableTiming |
+                              CUevent_st::kInterprocess;
+  if ((flags & ~kKnown) != 0) return IpcStatus::kInvalidValue;
+  if ((flags & CUevent_st::kInterprocess) != 0 &&
+      (flags & CUevent_st::kDisableTiming) == 0)
+    return IpcStatus::kInvalidValue;
+  CUevent_st *event = new CUevent_st(flags);
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  g_timer_events[event->get_uid()] = event;
+  *event_out = event;
+  return IpcStatus::kOk;
+}
+
+bool destroy_tracked_event(const void *event) {
+  CUevent_st *found = find_event_by_pointer(event);
+  if (found == nullptr) return false;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  g_timer_events.erase(found->get_uid());
+  // The object is intentionally not deleted: queued stream operations may
+  // still reference it. Erasing it from the tracker is what makes later
+  // IPC export/open and double-destroy fail closed.
+  return true;
+}
+
+IpcStatus ipc_export_event(const void *event, void *handle_out) {
+  if (handle_out == nullptr || event == nullptr)
+    return IpcStatus::kInvalidValue;
+  CUevent_st *found = find_event_by_pointer(event);
+  if (found == nullptr || !found->interprocess() || !found->disable_timing())
+    return IpcStatus::kInvalidHandle;
+  ipc_encode_handle(kIpcKindEvent, static_cast<uint64_t>(found->get_uid()), 0,
+                    0, handle_out);
+  return IpcStatus::kOk;
+}
+
+IpcStatus ipc_open_event(const void *handle, CUevent_st **event_out) {
+  if (event_out == nullptr) return IpcStatus::kInvalidValue;
+  *event_out = nullptr;
+  IpcHandlePayload payload;
+  const IpcStatus status = ipc_decode_handle(handle, kIpcKindEvent, &payload);
+  if (status != IpcStatus::kOk) return status;
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  auto it = g_timer_events.find(static_cast<unsigned>(payload.id));
+  if (it == g_timer_events.end() || !it->second->interprocess())
+    return IpcStatus::kInvalidHandle;
+  // Imported events behave like locally created disable-timing events and
+  // share completion state with the exported event.
+  CUevent_st *imported =
+      new CUevent_st(it->second, CUevent_st::kDisableTiming);
+  g_timer_events[imported->get_uid()] = imported;
+  *event_out = imported;
+  return IpcStatus::kOk;
+}
+
+// --- Streams and attachment -------------------------------------------------
+void register_stream(CUstream_st *stream) {
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  g_registered_streams.insert(stream);
+}
+
+bool stream_is_registered(CUstream_st *stream) {
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  return g_registered_streams.count(stream) != 0;
+}
+
+void unregister_stream(CUstream_st *stream) {
+  std::lock_guard<std::mutex> lock(g_ipc_mutex);
+  g_registered_streams.erase(stream);
+  // Destroying a stream drops its single-stream associations; the memory
+  // reverts to its default (global) visibility.
+  const unsigned uid = stream->get_uid();
+  for (auto it = g_attachments.begin(); it != g_attachments.end();) {
+    if (it->second.flags == kMemAttachSingle && it->second.stream_uid == uid)
+      it = g_attachments.erase(it);
+    else
+      ++it;
+  }
+}
+
+// Validates an attach request and enqueues it in stream order. Valid targets
+// are managed allocations and host-accessible pageable regions; tracked
+// device-only allocations, freed allocations, unknown flags, and streams
+// this process did not create are rejected.
+IpcStatus enqueue_attach_mem(void *stream, void *ptr, size_t length,
+                             unsigned flags) {
+  if (ptr == nullptr) return IpcStatus::kInvalidValue;
+  if (flags != kMemAttachGlobal && flags != kMemAttachHost &&
+      flags != kMemAttachSingle)
+    return IpcStatus::kInvalidValue;
+
+  CUstream_st *stream_ptr = static_cast<CUstream_st *>(stream);
+  const uintptr_t stream_value = reinterpret_cast<uintptr_t>(stream);
+  // NULL, cudaStreamLegacy (0x1), and cudaStreamPerThread (0x2) all denote
+  // a default stream here; the simulator has no per-thread default stream.
+  const bool default_stream = stream_value <= 2;
+  // Attachment may be the first CUDA call; the stream manager and pinned
+  // registry only exist after device initialization.
+  GPGPUSim_Context(GPGPU_Context());
+  if (GPGPU_Context()->api->pinned_memory_size.count(ptr) != 0)
+    return IpcStatus::kInvalidValue;
+  unsigned stream_uid = 0;
+  size_t effective_length = length;
+  {
+    std::lock_guard<std::mutex> lock(g_ipc_mutex);
+    if (!default_stream) {
+      if (g_registered_streams.count(stream_ptr) == 0)
+        return IpcStatus::kInvalidValue;
+      stream_uid = stream_ptr->get_uid();
+    }
+    uintptr_t base = 0;
+    AllocationRecord *record = nullptr;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+    if (find_allocation_locked(address, &base, &record)) {
+      if (!record->live || !record->managed)
+        return IpcStatus::kInvalidValue;
+      const size_t remaining = record->size - (address - base);
+      effective_length = length == 0 ? remaining : length;
+      if (effective_length > remaining) return IpcStatus::kInvalidValue;
+    } else {
+      // Host-accessible pageable region: an explicit, non-wrapping length
+      // is required because there is no allocation to take it from. An
+      // address inside the simulated device heap that is not a registered
+      // managed allocation is device memory (or fabricated), not pageable
+      // host memory, and pinned host allocations are not pageable either.
+      if (length == 0 || address + length < address)
+        return IpcStatus::kInvalidValue;
+      if (address >= GLOBAL_HEAP_START &&
+          address < GLOBAL_HEAP_START + 0x80000000ull)
+        return IpcStatus::kInvalidValue;
+    }
+  }
+
+  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+  const size_t attach_length = effective_length;
+  stream_operation op(default_stream ? nullptr : stream_ptr,
+                      [address, attach_length, flags, stream_uid] {
+                        std::lock_guard<std::mutex> lock(g_ipc_mutex);
+                        AttachRecord record;
+                        record.length = attach_length;
+                        record.flags = flags;
+                        record.stream_uid = stream_uid;
+                        g_attachments[address] = record;
+                      });
+  GPGPU_Context()->the_gpgpusim->g_stream_manager->push(op);
+  return IpcStatus::kOk;
+}
+
+}  // namespace
 
 extern int cuobjdump_lex_init(yyscan_t *scanner);
 extern void cuobjdump_set_in(FILE *_in_str, yyscan_t yyscanner);
@@ -1513,10 +1935,13 @@ cudaError_t cudaMallocInternal(void **devPtr, size_t size,
   }
   CUctx_st *context = GPGPUSim_Context(ctx);
   *devPtr = context->get_device()->get_gpgpu()->gpu_malloc(size);
+  if (*devPtr) {
+    ctx->api->g_mallocPtr_Size[(unsigned long long)*devPtr] = size;
+    register_allocation(*devPtr, size);
+  }
   if (g_debug_execution >= 3) {
     printf("GPGPU-Sim PTX: cudaMallocing %zu bytes starting at 0x%llx..\n",
            size, (unsigned long long)*devPtr);
-    ctx->api->g_mallocPtr_Size[(unsigned long long)*devPtr] = size;
   }
   if (*devPtr) {
     return g_last_cudaError = cudaSuccess;
@@ -1587,6 +2012,8 @@ cudaMallocPitchInternal(void **devPtr, size_t *pitch, size_t width,
   *devPtr = context->get_device()->get_gpgpu()->gpu_malloc(
       malloc_width_inbytes * height);
   pitch[0] = malloc_width_inbytes;
+  if (*devPtr)
+    register_allocation(*devPtr, malloc_width_inbytes * height);
   if (*devPtr) {
     return g_last_cudaError = cudaSuccess;
   } else {
@@ -4164,6 +4591,7 @@ __host__ cudaError_t CUDARTAPI cudaMallocManaged(void **devPtr, size_t size,
   alloc->size = size;
   alloc->flags = flags;
   managed_registry()[host_ptr] = alloc;
+  register_allocation(host_ptr, size, /*managed=*/true);
   *devPtr = host_ptr;
   return g_last_cudaError = cudaSuccess;
 }
@@ -4373,6 +4801,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamCreateInternal(
   GPGPUSim_Context(ctx);
 #if (CUDART_VERSION >= 3000)
   *stream = new struct CUstream_st();
+  register_stream(*stream);
   ctx->the_gpgpusim->g_stream_manager->add_stream(*stream);
 #else
   *stream = 0;
@@ -4398,12 +4827,15 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroyInternal(
 #if (CUDART_VERSION >= 3000)
   if (!gpgpusim_stream(stream))
     return g_last_cudaError = cudaErrorInvalidResourceHandle;
+  if (!stream_is_registered(stream))
+    return g_last_cudaError = cudaErrorInvalidValue;
   // per-stream synchronization required for application using external
   // libraries without explicit synchronization in the code to avoid the
   // stream_manager from spinning forever to destroy non-empty streams without
   // making any forward progress.
   stream->synchronize();
   erase_stream_attributes(stream);
+  unregister_stream(stream);
   ctx->the_gpgpusim->g_stream_manager->destroy_stream(stream);
 #endif
   return g_last_cudaError = cudaSuccess;
@@ -4426,10 +4858,13 @@ __host__ cudaError_t CUDARTAPI cudaStreamSynchronizeInternal(
   }
 #if (CUDART_VERSION >= 3000)
   GPGPUSim_Context(ctx);
-  if (struct CUstream_st *s = gpgpusim_stream(stream))
+  if (struct CUstream_st *s = gpgpusim_stream(stream)) {
+    if (!stream_is_registered(s))
+      return g_last_cudaError = cudaErrorInvalidValue;
     s->synchronize();
-  else
+  } else {
     ctx->synchronize();
+  }
   managed_sync_to_host(ctx);
 #else
   printf(
@@ -4580,15 +5015,13 @@ CUresult CUDAAPI cuLaunchKernelInternal(
 #endif /* CUDART_VERSION >= 4000 */
 
 CUevent_st *get_event(cudaEvent_t event) {
-  unsigned event_uid;
 #if CUDART_VERSION >= 3000
-  event_uid = event->get_uid();
+  return find_event_by_pointer(event);
 #else
-  event_uid = event;
-#endif
-  event_tracker_t::iterator e = g_timer_events.find(event_uid);
+  event_tracker_t::iterator e = g_timer_events.find(event);
   if (e == g_timer_events.end()) return NULL;
   return e->second;
+#endif
 }
 
 __host__ cudaError_t CUDARTAPI cudaEventRecordInternal(
@@ -4603,7 +5036,7 @@ __host__ cudaError_t CUDARTAPI cudaEventRecordInternal(
     announce_call(__my_func__);
   }
   CUevent_st *e = get_event(event);
-  if (!e) return g_last_cudaError = cudaErrorUnknown;
+  if (!e) return g_last_cudaError = cudaErrorInvalidResourceHandle;
   stream = normalize_legacy_stream(stream);
   {
     CaptureSession *capture_session = nullptr;
@@ -4621,6 +5054,8 @@ __host__ cudaError_t CUDARTAPI cudaEventRecordInternal(
     }
   }
   struct CUstream_st *s = gpgpusim_stream(stream);
+  if (s && !stream_is_registered(s))
+    return g_last_cudaError = cudaErrorInvalidValue;
   GPGPUSim_Context(ctx);
   stream_operation op(e, s);
   e->issue();
@@ -4642,6 +5077,10 @@ __host__ cudaError_t CUDARTAPI cudaStreamWaitEventInternal(
   }
   // reference:
   // https://www.cs.cmu.edu/afs/cs/academic/class/15668-s11/www/cuda-doc/html/group__CUDART__STREAM_gfe68d207dc965685d92d3f03d77b0876.html
+  if (flags != 0) return g_last_cudaError = cudaErrorInvalidValue;
+  if (reinterpret_cast<uintptr_t>(stream) > 2 &&
+      !stream_is_registered(stream))
+    return g_last_cudaError = cudaErrorInvalidValue;
   CUevent_st *e = get_event(event);
   if (!e) {
     printf(
@@ -4925,10 +5364,23 @@ __host__ cudaError_t CUDARTAPI cudaFree(void *devPtr) {
     cudaError_t capture_error = capture_unsafe_gate("cudaFree");
     if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   }
-  if (managed_free_if_managed(devPtr))
-    return g_last_cudaError = cudaSuccess;
-  // TODO...  manage g_global_mem space?
-  return g_last_cudaError = cudaSuccess;
+  // The bump allocator does not reclaim address space, but freeing a tracked
+  // allocation retires it: stale IPC handles stop opening, a second free is
+  // an error, and freeing while an imported IPC mapping is open is rejected
+  // (undefined behavior in CUDA) instead of silently invalidating the
+  // mapping. Untracked pointers keep the historical no-op behavior. Managed
+  // allocations are tracked too; their host buffer is released only on a
+  // successful free.
+  switch (free_allocation(devPtr)) {
+    case FreeStatus::kFreed:
+    case FreeStatus::kUntracked:
+      managed_free_if_managed(devPtr);
+      return g_last_cudaError = cudaSuccess;
+    case FreeStatus::kAlreadyFreed:
+    case FreeStatus::kIpcMappingOpen:
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  return g_last_cudaError = cudaErrorUnknown;
 }
 __host__ cudaError_t CUDARTAPI cudaFreeHost(void *ptr) {
   if (g_debug_execution >= 3) {
@@ -5329,8 +5781,8 @@ __host__ cudaError_t CUDARTAPI cudaIpcGetMemHandle(cudaIpcMemHandle_t *handle,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  return g_last_cudaError =
+             ipc_runtime_error(ipc_export_mem(devPtr, handle));
 }
 
 __host__ cudaError_t cudaIpcOpenMemHandle(void **devPtr,
@@ -5339,8 +5791,36 @@ __host__ cudaError_t cudaIpcOpenMemHandle(void **devPtr,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  return g_last_cudaError =
+             ipc_runtime_error(ipc_open_mem(&handle, flags, devPtr));
+}
+
+__host__ cudaError_t CUDARTAPI cudaIpcCloseMemHandle(void *devPtr) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  return g_last_cudaError = ipc_runtime_error(ipc_close_mem(devPtr));
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaIpcGetEventHandle(cudaIpcEventHandle_t *handle, cudaEvent_t event) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  return g_last_cudaError =
+             ipc_runtime_error(ipc_export_event(event, handle));
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaIpcOpenEventHandle(cudaEvent_t *event, cudaIpcEventHandle_t handle) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (event == nullptr) return g_last_cudaError = cudaErrorInvalidValue;
+  CUevent_st *imported = nullptr;
+  const IpcStatus status = ipc_open_event(&handle, &imported);
+  *event = imported;
+  return g_last_cudaError = ipc_runtime_error(status);
 }
 
 
@@ -5618,6 +6098,22 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream) {
   return cudaStreamDestroyInternal(stream);
 }
 
+__host__ cudaError_t CUDARTAPI cudaStreamAttachMemAsync(cudaStream_t stream,
+                                                        void *devPtr,
+                                                        size_t length,
+                                                        unsigned int flags) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  {
+    cudaError_t capture_error =
+        capture_unsafe_gate("cudaStreamAttachMemAsync");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+  }
+  return g_last_cudaError = ipc_runtime_error(
+             enqueue_attach_mem(stream, devPtr, length, flags));
+}
+
 __host__ cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream) {
   return cudaStreamSynchronizeInternal(stream);
 }
@@ -5629,8 +6125,11 @@ __host__ cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t stream) {
 #if (CUDART_VERSION >= 3000)
   gpgpu_context *ctx = GPGPU_Context();
   GPGPUSim_Context(ctx);
-  if (struct CUstream_st *s = gpgpusim_stream(stream))
+  if (struct CUstream_st *s = gpgpusim_stream(stream)) {
+    if (!stream_is_registered(s))
+      return g_last_cudaError = cudaErrorInvalidValue;
     return g_last_cudaError = s->empty() ? cudaSuccess : cudaErrorNotReady;
+  }
   return g_last_cudaError =
              ctx->the_gpgpusim->g_stream_manager->empty_protected()
                  ? cudaSuccess
@@ -5655,8 +6154,15 @@ __host__ cudaError_t CUDARTAPI cudaEventCreate(cudaEvent_t *event) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  CUevent_st *e = new CUevent_st(false);
-  g_timer_events[e->get_uid()] = e;
+  if (event == nullptr) return g_last_cudaError = cudaErrorInvalidValue;
+  CUevent_st *e = nullptr;
+  const IpcStatus status = create_tracked_event(0, &e);
+  if (status != IpcStatus::kOk) {
+#if CUDART_VERSION >= 3000
+    *event = nullptr;
+#endif
+    return g_last_cudaError = ipc_runtime_error(status);
+  }
 #if CUDART_VERSION >= 3000
   *event = e;
 #else
@@ -5736,10 +6242,11 @@ __host__ cudaError_t CUDARTAPI cudaEventSynchronize(cudaEvent_t event) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  CUevent_st *e = get_event(event);
+  if (e == nullptr) return g_last_cudaError = cudaErrorInvalidValue;
   printf("GPGPU-Sim API: cudaEventSynchronize ** waiting for event\n");
   fflush(stdout);
-  CUevent_st *e = (CUevent_st *)event;
-  while (!e->done());
+  while (!e->done()) usleep(100);
   printf("GPGPU-Sim API: cudaEventSynchronize ** event detected\n");
   fflush(stdout);
   return g_last_cudaError = cudaSuccess;
@@ -5749,12 +6256,8 @@ __host__ cudaError_t CUDARTAPI cudaEventDestroy(cudaEvent_t event) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  CUevent_st *e = get_event(event);
-  unsigned event_uid = e->get_uid();
-  event_tracker_t::iterator pe = g_timer_events.find(event_uid);
-  if (pe == g_timer_events.end())
+  if (!destroy_tracked_event(event))
     return g_last_cudaError = cudaErrorInvalidValue;
-  g_timer_events.erase(pe);
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -5769,6 +6272,8 @@ __host__ cudaError_t CUDARTAPI cudaEventElapsedTime(float *ms,
   CUevent_st *s = get_event(start);
   CUevent_st *e = get_event(end);
   if (s == NULL || e == NULL) return g_last_cudaError = cudaErrorUnknown;
+  if (s->disable_timing() || e->disable_timing())
+    return g_last_cudaError = cudaErrorInvalidValue;
   if (!s->done() || !e->done())
     return g_last_cudaError = cudaErrorNotReady;
   // CUDA event time follows the device timeline, not simulator host runtime.
@@ -6896,8 +7401,18 @@ cudaError_t CUDARTAPI cudaFuncGetAttributes(struct cudaFuncAttributes *attr,
 }
 
 cudaError_t CUDARTAPI cudaEventCreateWithFlags(cudaEvent_t *event, int flags) {
-  CUevent_st *e = new CUevent_st(flags == cudaEventBlockingSync);
-  g_timer_events[e->get_uid()] = e;
+  if (event == nullptr) return g_last_cudaError = cudaErrorInvalidValue;
+  CUevent_st *e = nullptr;
+  // Record the full flag set: IPC export requires interprocess +
+  // disable-timing, which the old blocking-only boolean discarded.
+  const IpcStatus status =
+      create_tracked_event(static_cast<unsigned>(flags), &e);
+  if (status != IpcStatus::kOk) {
+#if CUDART_VERSION >= 3000
+    *event = nullptr;
+#endif
+    return g_last_cudaError = ipc_runtime_error(status);
+  }
 #if CUDART_VERSION >= 3000
   *event = e;
 #else
@@ -7642,6 +8157,7 @@ inline CUresult memset_d(uint64_t dst, const void *pattern, size_t elem,
 inline CUstream make_stream(unsigned flags, int priority, CUgreenCtx green) {
   ensure_init();
   CUstream s = new CUstream_st();
+  register_stream(s);
   GPGPU_Context()->the_gpgpusim->g_stream_manager->add_stream(s);
   std::lock_guard<std::mutex> lock(state().mutex);
   state().streams[s] = StreamInfo{flags, priority, green, false};
@@ -8995,22 +9511,35 @@ CUresult CUDAAPI cuMemGetInfo(size_t *free, size_t *total) {
 }
 
 CUresult CUDAAPI cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
-  if (!dptr || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!dptr) return CUDA_ERROR_INVALID_VALUE;
+  *dptr = 0;
+  if (bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
   flash_drv::ensure_init();
   void *p = flash_drv::primary_context()->get_device()->get_gpgpu()->gpu_malloc(bytesize);
   if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
   *dptr = (CUdeviceptr)p;
-  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
-  flash_drv::state().allocations[*dptr] = bytesize;
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().allocations[*dptr] = bytesize;
+  }
+  register_allocation(p, bytesize);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch,
                                  size_t WidthInBytes, size_t Height,
                                  unsigned int ElementSizeBytes) {
-  if (!dptr || !pPitch || WidthInBytes == 0 || Height == 0)
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!dptr || !pPitch) return CUDA_ERROR_INVALID_VALUE;
+  *dptr = 0;
+  *pPitch = 0;
+  if (WidthInBytes == 0 || Height == 0 || ElementSizeBytes == 0)
     return CUDA_ERROR_INVALID_VALUE;
-  (void)ElementSizeBytes;
   size_t pitch = (WidthInBytes + 255) & ~(size_t)255;
   CUresult r = cuMemAlloc(dptr, pitch * Height);
   if (r == CUDA_SUCCESS) *pPitch = pitch;
@@ -9037,20 +9566,48 @@ CUresult CUDAAPI cuMemFree(CUdeviceptr dptr) {
     }
     return CUDA_ERROR_INVALID_VALUE;
   }
-  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
-  flash_drv::state().allocations.erase(dptr);
-  return CUDA_SUCCESS;
+  switch (free_allocation(reinterpret_cast<void *>(dptr))) {
+    case FreeStatus::kFreed: {
+      {
+        std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+        flash_drv::state().allocations.erase(dptr);
+      }
+      managed_free_if_managed(reinterpret_cast<void *>(dptr));
+      return CUDA_SUCCESS;
+    }
+    case FreeStatus::kAlreadyFreed:
+    case FreeStatus::kIpcMappingOpen:
+      return CUDA_ERROR_INVALID_VALUE;
+    case FreeStatus::kUntracked: {
+      std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+      auto it = flash_drv::state().allocations.find(dptr);
+      if (it == flash_drv::state().allocations.end())
+        return CUDA_ERROR_INVALID_VALUE;
+      flash_drv::state().allocations.erase(it);
+      return CUDA_SUCCESS;
+    }
+  }
+  return CUDA_ERROR_UNKNOWN;
 }
 
 CUresult CUDAAPI cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize,
                                       CUdeviceptr dptr) {
-  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
-  for (auto &kv : flash_drv::state().allocations) {
-    if (dptr >= kv.first && dptr < kv.first + kv.second) {
-      if (pbase) *pbase = kv.first;
-      if (psize) *psize = kv.second;
-      return CUDA_SUCCESS;
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    for (auto &kv : flash_drv::state().allocations) {
+      if (dptr >= kv.first && dptr < kv.first + kv.second) {
+        if (pbase) *pbase = kv.first;
+        if (psize) *psize = kv.second;
+        return CUDA_SUCCESS;
+      }
     }
+  }
+  uintptr_t base = 0;
+  size_t size = 0;
+  if (allocation_range(reinterpret_cast<void *>(dptr), &base, &size)) {
+    if (pbase) *pbase = base;
+    if (psize) *psize = size;
+    return CUDA_SUCCESS;
   }
   return CUDA_ERROR_INVALID_VALUE;
 }
@@ -9059,6 +9616,8 @@ CUresult CUDAAPI cuMemAllocHost(void **pp, size_t bytesize) {
   if (!pp || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
   *pp = malloc(bytesize);
   if (!*pp) return CUDA_ERROR_OUT_OF_MEMORY;
+  flash_drv::ensure_init();
+  GPGPU_Context()->api->pinned_memory_size[*pp] = bytesize;
   std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
   flash_drv::state().host_allocations[*pp] = bytesize;
   return CUDA_SUCCESS;
@@ -9106,8 +9665,24 @@ CUresult CUDAAPI cuMemHostGetFlags(unsigned int *pFlags, void *p) {
 
 CUresult CUDAAPI cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
                                    unsigned int flags) {
-  (void)flags;
-  return cuMemAlloc(dptr, bytesize);
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!dptr) return CUDA_ERROR_INVALID_VALUE;
+  *dptr = 0;
+  if (bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (flags != CU_MEM_ATTACH_GLOBAL && flags != CU_MEM_ATTACH_HOST)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  void *ptr = nullptr;
+  // Driver API calls do not overwrite the runtime API last error.
+  cudaError_t saved_error = g_last_cudaError;
+  cudaError_t result = cudaMallocManaged(&ptr, bytesize, flags);
+  g_last_cudaError = saved_error;
+  if (result == cudaErrorInvalidValue) return CUDA_ERROR_INVALID_VALUE;
+  if (result != cudaSuccess) return CUDA_ERROR_OUT_OF_MEMORY;
+  *dptr = reinterpret_cast<CUdeviceptr>(ptr);
+  return CUDA_SUCCESS;
 }
 
 #endif /* CUDART_VERSION >= 6000 */
@@ -9134,8 +9709,7 @@ CUresult CUDAAPI cuIpcGetEventHandle(CUipcEventHandle *pHandle, CUevent event) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return ipc_driver_error(ipc_export_event(event, pHandle));
 }
 
 CUresult CUDAAPI cuIpcOpenEventHandle(CUevent *phEvent,
@@ -9143,16 +9717,23 @@ CUresult CUDAAPI cuIpcOpenEventHandle(CUevent *phEvent,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (phEvent == nullptr) return CUDA_ERROR_INVALID_VALUE;
+  CUevent_st *imported = nullptr;
+  const IpcStatus status = ipc_open_event(&handle, &imported);
+  *phEvent = imported;
+  if (status == IpcStatus::kOk) {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().events.insert(imported);
+  }
+  return ipc_driver_error(status);
 }
 
 CUresult CUDAAPI cuIpcGetMemHandle(CUipcMemHandle *pHandle, CUdeviceptr dptr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return ipc_driver_error(
+      ipc_export_mem(reinterpret_cast<void *>(dptr), pHandle));
 }
 
 CUresult CUDAAPI cuIpcOpenMemHandle(CUdeviceptr *pdptr, CUipcMemHandle handle,
@@ -9160,16 +9741,18 @@ CUresult CUDAAPI cuIpcOpenMemHandle(CUdeviceptr *pdptr, CUipcMemHandle handle,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (pdptr == nullptr) return CUDA_ERROR_INVALID_VALUE;
+  void *ptr = nullptr;
+  const IpcStatus status = ipc_open_mem(&handle, Flags, &ptr);
+  *pdptr = reinterpret_cast<CUdeviceptr>(ptr);
+  return ipc_driver_error(status);
 }
 
 CUresult CUDAAPI cuIpcCloseMemHandle(CUdeviceptr dptr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return ipc_driver_error(ipc_close_mem(reinterpret_cast<void *>(dptr)));
 }
 
 #endif /* CUDART_VERSION >= 4010 */
@@ -9532,7 +10115,11 @@ CUresult CUDAAPI cuPointerGetAttributes(unsigned int numAttributes,
 /** @} */ /* END CUDA_UNIFIED */
 
 CUresult CUDAAPI cuStreamCreate(CUstream *phStream, unsigned int Flags) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
   if (!phStream) return CUDA_ERROR_INVALID_VALUE;
+  *phStream = nullptr;
   if (Flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
   *phStream = flash_drv::make_stream(Flags, 0, nullptr);
   return CUDA_SUCCESS;
@@ -9564,10 +10151,23 @@ CUresult CUDAAPI cuStreamGetFlags(CUstream hStream, unsigned int *flags) {
 
 CUresult CUDAAPI cuStreamWaitEvent(CUstream hStream, CUevent hEvent,
                                    unsigned int Flags) {
-  if (!hEvent || Flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (Flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  if (find_event_by_pointer(hEvent) == nullptr)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (reinterpret_cast<uintptr_t>(hStream) > 2 &&
+      !stream_is_registered(hStream))
+    return CUDA_ERROR_INVALID_HANDLE;
   flash_drv::ensure_init();
-  flash_drv::push_op(stream_operation(hStream, hEvent, Flags));
-  return CUDA_SUCCESS;
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result = cudaStreamWaitEventInternal(hStream, hEvent, Flags) ==
+                            cudaSuccess
+                        ? CUDA_SUCCESS
+                        : CUDA_ERROR_INVALID_VALUE;
+  g_last_cudaError = saved_error;
+  return result;
 }
 
 CUresult CUDAAPI cuStreamAddCallback(CUstream hStream,
@@ -9587,8 +10187,8 @@ CUresult CUDAAPI cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return ipc_driver_error(enqueue_attach_mem(
+      hStream, reinterpret_cast<void *>(dptr), length, flags));
 }
 
 #endif /* CUDART_VERSION >= 6000 */
@@ -9601,11 +10201,11 @@ CUresult CUDAAPI cuStreamQuery(CUstream hStream) {
   // Driver API calls do not overwrite the runtime API last error.
   // A null/legacy stream maps to stream zero inside cudaStreamQuery.
   cudaError_t saved_error = g_last_cudaError;
-  CUresult result = cudaStreamQuery((cudaStream_t)hStream) == cudaSuccess
-                        ? CUDA_SUCCESS
-                        : CUDA_ERROR_NOT_READY;
+  cudaError_t query = cudaStreamQuery((cudaStream_t)hStream);
   g_last_cudaError = saved_error;
-  return result;
+  if (query == cudaSuccess) return CUDA_SUCCESS;
+  if (query == cudaErrorNotReady) return CUDA_ERROR_NOT_READY;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 CUresult CUDAAPI cuStreamSynchronize(CUstream hStream) {
@@ -9617,17 +10217,17 @@ CUresult CUDAAPI cuStreamSynchronize(CUstream hStream) {
   // the queued kernel and copies complete lets the host read stale data.
   // Driver API calls do not overwrite the runtime API last error.
   cudaError_t saved_error = g_last_cudaError;
-  CUresult result =
-      cudaStreamSynchronizeInternal((cudaStream_t)hStream) == cudaSuccess
-          ? CUDA_SUCCESS
-          : CUDA_ERROR_UNKNOWN;
+  cudaError_t sync = cudaStreamSynchronizeInternal((cudaStream_t)hStream);
   g_last_cudaError = saved_error;
-  return result;
+  if (sync == cudaSuccess) return CUDA_SUCCESS;
+  if (sync == cudaErrorInvalidValue) return CUDA_ERROR_INVALID_HANDLE;
+  return CUDA_ERROR_UNKNOWN;
 }
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuStreamDestroy(CUstream hStream) {
   if (!hStream) return CUDA_ERROR_INVALID_VALUE;
+  if (!stream_is_registered(hStream)) return CUDA_ERROR_INVALID_HANDLE;
   flash_drv::ensure_init();
   hStream->synchronize();
   {
@@ -9635,6 +10235,8 @@ CUresult CUDAAPI cuStreamDestroy(CUstream hStream) {
     auto it = flash_drv::state().streams.find(hStream);
     if (it != flash_drv::state().streams.end()) it->second.destroyed = true;
   }
+  unregister_stream(hStream);
+  erase_stream_attributes((cudaStream_t)hStream);
   GPGPU_Context()->the_gpgpusim->g_stream_manager->destroy_stream(hStream);
   return CUDA_SUCCESS;
 }
@@ -9643,38 +10245,66 @@ CUresult CUDAAPI cuStreamDestroy(CUstream hStream) {
 /** @} */ /* END CUDA_STREAM */
 
 CUresult CUDAAPI cuEventCreate(CUevent *phEvent, unsigned int Flags) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
   if (!phEvent) return CUDA_ERROR_INVALID_VALUE;
   flash_drv::ensure_init();
-  *phEvent = new CUevent_st((Flags & 1u) != 0);
+  CUevent_st *event = nullptr;
+  const IpcStatus status = create_tracked_event(Flags, &event);
+  *phEvent = event;
+  if (status != IpcStatus::kOk) return ipc_driver_error(status);
   std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
   flash_drv::state().events.insert(*phEvent);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuEventRecord(CUevent hEvent, CUstream hStream) {
-  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (find_event_by_pointer(hEvent) == nullptr)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (reinterpret_cast<uintptr_t>(hStream) > 2 &&
+      !stream_is_registered(hStream))
+    return CUDA_ERROR_INVALID_HANDLE;
   flash_drv::ensure_init();
-  hEvent->issue();
-  flash_drv::push_op(stream_operation(hEvent, hStream));
-  return CUDA_SUCCESS;
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result = cudaEventRecordInternal(hEvent, hStream) == cudaSuccess
+                        ? CUDA_SUCCESS
+                        : CUDA_ERROR_INVALID_VALUE;
+  g_last_cudaError = saved_error;
+  return result;
 }
 
 CUresult CUDAAPI cuEventQuery(CUevent hEvent) {
-  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
-  return hEvent->done() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  CUevent_st *event = find_event_by_pointer(hEvent);
+  if (event == nullptr) return CUDA_ERROR_INVALID_HANDLE;
+  return event->done() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 
 CUresult CUDAAPI cuEventSynchronize(CUevent hEvent) {
-  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  CUevent_st *event = find_event_by_pointer(hEvent);
+  if (event == nullptr) return CUDA_ERROR_INVALID_HANDLE;
   flash_drv::ensure_init();
   GPGPU_Context()->synchronize();
-  while (!hEvent->done()) std::this_thread::yield();
+  while (!event->done()) std::this_thread::yield();
   return CUDA_SUCCESS;
 }
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuEventDestroy(CUevent hEvent) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
   if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  if (!destroy_tracked_event(hEvent)) return CUDA_ERROR_INVALID_HANDLE;
   std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
   flash_drv::state().events.erase(hEvent);
   return CUDA_SUCCESS;
@@ -9683,10 +10313,18 @@ CUresult CUDAAPI cuEventDestroy(CUevent hEvent) {
 
 CUresult CUDAAPI cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
                                     CUevent hEnd) {
-  if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
-  if (!hStart->done() || !hEnd->done()) return CUDA_ERROR_NOT_READY;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!pMilliseconds) return CUDA_ERROR_INVALID_VALUE;
+  CUevent_st *start = find_event_by_pointer(hStart);
+  CUevent_st *end = find_event_by_pointer(hEnd);
+  if (start == nullptr || end == nullptr) return CUDA_ERROR_INVALID_HANDLE;
+  if (start->disable_timing() || end->disable_timing())
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!start->done() || !end->done()) return CUDA_ERROR_NOT_READY;
   flash_drv::ensure_init();
-  *pMilliseconds = (float)((hEnd->sim_cycle() - hStart->sim_cycle()) /
+  *pMilliseconds = (float)((end->sim_cycle() - start->sim_cycle()) /
       GPGPU_Context()->the_gpgpusim->g_the_gpu->shader_clock());
   return CUDA_SUCCESS;
 }
@@ -11005,11 +11643,7 @@ extern "C" CUresult CUDAAPI cuStreamAttachMemAsync_ptsz(CUstream hStream,
                                                         CUdeviceptr dptr,
                                                         size_t length,
                                                         unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamAttachMemAsync(hStream, dptr, length, flags);
 }
 
 extern "C" CUresult CUDAAPI cuGraphicsMapResources_ptsz(
@@ -11215,18 +11849,6 @@ __host__ cudaError_t CUDARTAPI cudaFreeAsync(void *devPtr,
 __host__ cudaError_t CUDARTAPI cudaFreeAsync_ptsz(void *devPtr,
                                                   cudaStream_t hStream) {
   return cudaFreeAsync(devPtr, hStream);
-}
-
-__host__ cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event, cudaIpcEventHandle_t handle) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaIpcGetEventHandle(cudaIpcEventHandle_t *handle, cudaEvent_t event) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaIpcCloseMemHandle(void *devPtr) {
-  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ __cudart_builtin__ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop, int device) {

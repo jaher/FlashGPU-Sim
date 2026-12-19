@@ -127,6 +127,7 @@ sources = [
   "integration/cuda_malloc_async_test.cu",
   "integration/cuda_stream_async_memcpy_test.cu",
   "integration/cuda_graphs_test.cu",
+  "integration/cuda_ipc_stream_attach_test.cu",
   "integration/dsm_test.cu",
   "integration/mbarrier_cluster_test.cu",
   "integration/tma_cluster_multicast_test.cu",
