@@ -673,9 +673,30 @@ the launch cursor installed by the runtime/timing adapter, writes the
 mbarrier transaction bytes. Timing projection is an mbarrier
 complete-tx of 16 bytes with both address operands as sources.
 
-Explicit gap: `.BROADCAST` peer replication. Hardware delivers the
-response and completion to every CTA in the cluster; the functional
-frontend owns only the issuing CTA's memory and mbarrier state, so the
-claim, local response, and local completion are exact while peer
-delivery is not performed. The recorded CLC effect carries the
-broadcast flag for a future cluster-aware adapter.
+.BROADCAST replicates the same 16-byte response and 16-byte
+mbarrier completion to every other CTA in the issuing cluster at the
+same shared offsets, through a `cluster_broadcast_state` shared by
+the cluster's CTAs. The timing adapter registers each CTA as it is
+allocated on an SM (peers may live in other per-SM runtime
+instances; a process-wide registry keyed by launch and cluster
+origin holds the shared state), so co-resident peers are written
+immediately and a peer allocated later receives queued copies at
+registration. The functional adapter issues a whole cluster before
+executing its members sequentially in rank order, so broadcasts
+from an earlier rank queue for later peers and apply when they
+start; a broadcast to an already-departed peer (only reachable in
+the sequential adapter, or from a non-conforming program) fails
+closed before any claim is made, as does a broadcast with no
+installed peer set. A peer completion that arrives before the peer
+executes its mbarrier initialization is retained and folded into
+that mbarrier's early-completion count at initialization, so the
+matching `arrive.expect_tx` still matches it. For a non-cluster
+launch the cluster is the issuing CTA alone and .BROADCAST is local
+delivery. The recorded CLC effect carries the broadcast flag, the
+peer delivery count, and the expected peer count.
+
+Model limits: delivery is functional at issue, with mbarrier-class
+timing projection and no separate CLC claim latency or broadcast
+interconnect timing for peer writes. Only not-yet-issued clusters
+can be canceled; a partially issued cluster declines (the request
+reports not-canceled) rather than canceling started CTAs.
