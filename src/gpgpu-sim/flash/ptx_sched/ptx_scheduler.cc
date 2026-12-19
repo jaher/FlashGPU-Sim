@@ -1253,6 +1253,15 @@ void collect_operand_regs(const operand_info &op, reg_set_t &regs) {
     return;
   }
 
+  if (op.get_double_operand_type() != 0) {
+    // Two-register address forms ([r1+r2], [r1+=r2], and the
+    // createpolicy.range.fabric [leid, off] pair) keep both symbols in
+    // the vector slots; get_symbol() would reinterpret that array.
+    add_reg(regs, op.vec_symbol_or_null(0));
+    add_reg(regs, op.vec_symbol_or_null(1));
+    return;
+  }
+
   if (op.is_memory_operand()) {
     add_reg(regs, op.get_symbol());
     return;
@@ -1470,6 +1479,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case BREV_OP:
   case CLZ_OP:
   case CNOT_OP:
+  case CREATEPOLICY_OP:
   case CVTA_OP:
   case DP4A_OP:
   case DP2A_OP:
