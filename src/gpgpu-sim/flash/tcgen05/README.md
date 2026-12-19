@@ -27,11 +27,21 @@ Current scope:
   (s8/u8 inputs, s32 accumulator, optional saturation, K=32).
 - Dense block-scaled MMA: `.kind::mxf8f6f4` (UE8M0 scales,
   `.scale_vec::1X`/`.block32`, K=32), `.kind::mxf4` (E2M1, UE8M0,
-  `.scale_vec::2X`/`.block32`, K=64) and `.kind::mxf4nvf4` (E2M1,
-  UE4M3 scales with `.scale_vec::4X`/`.block16`, or UE8M0 with
-  `.scale_vec::2X`/`.block32` or `.scale_vec::4X`/`.block16`, K=64).
-  Scale factors are read from TMEM in the PTX scale-factor layout
-  (32 lanes per subpartition, SFA_ID/SFB_ID byte sub-columns).
+  `.scale_vec::2X`/`.block32`) and `.kind::mxf4nvf4` (E2M1, UE4M3
+  scales with `.scale_vec::4X`/`.block16`, or UE8M0 with
+  `.scale_vec::2X`/`.block32` or `.scale_vec::4X`/`.block16`), at
+  K=64 and at K=96.  K=96 (idesc bit 31 set, bit 3 clear) exists
+  only on sm_103a/sm_107a: it executes only when the simulated
+  compute capability is 10.3/10.7 and is rejected with an explicit
+  message on sm_100a (B200), never silently accepted.  At K=96
+  `.block32` consumes 3 scale factors per row and `.block16`
+  consumes 6, while `.scale_vec::2X`/`.scale_vec::4X` still consume
+  2/4 (48/24 K elements each); an omitted scale-vectorsize
+  qualifier defaults to `.block32`.  Scale factors are read from
+  TMEM in the PTX scale-factor layout (32 lanes per subpartition,
+  SFA_ID/SFB_ID byte sub-columns), including the column-group spill
+  of the 3X/6X forms and SFA_ID/SFB_ID legality (any ID for 1X/3X,
+  0 or 2 for 2X/6X, 0 for 4X).
 - Shared-memory operands are gathered through the matrix descriptor
   in the PTX canonical layouts (no-swizzle and 32B/64B/128B swizzle,
   LBO/SBO, K-major and MN-major for f16/tf32; K-major core-matrix
@@ -39,6 +49,13 @@ Current scope:
   zero LBO/SBO selects the linearized gather the sparse/CTA-pair
   model was built and tested against; `.ws`/collector forms always
   gather linearized.
+- MN-major (transposed) narrow operands are supported for 8-bit
+  formats only (`.kind::f8f6f4`/`.kind::mxf8f6f4` E4M3/E5M2 and
+  `.kind::i8`, transpose A and/or B, same swizzle modes; 8-bit
+  transpose B requires N=16..256 step 16 for cta_group::1, step 32
+  validated for cta_group::2); sub-byte transpose and mxf4
+  transpose are illegal and rejected.  A narrow A operand may also
+  live in TMEM (K-major packed bytes/nibbles).
 - TMEM allocation, deallocation, register load/store, and accumulator storage.
 - `tcgen05.cp` for all data-movement shapes, including multicast
   (`.warpx2::02_13`, `.warpx2::01_23`, `.warpx4`, replicated across the
@@ -83,8 +100,11 @@ Unsupported execution variants (parsed where noted, then rejected
 fail-closed with a named message rather than approximated):
 
 - `.ashift`, sparse or `cta_group::2` narrow/block-scaled MMA, sparse
-  or `cta_group::2` `.ws`/collector MMA, the mxf4 K=96 form, MN-major
-  (transposed) narrow operands, narrow A operand in TMEM, and the
-  128B-with-32B-atomicity shared swizzle mode for MMA operands.
+  or `cta_group::2` `.ws`/collector MMA, the mxf4 K=128 form, UE5M3
+  scale type, the 128-lane scale-factor layout, the
+  leading-dimension absolute-address shared-descriptor mode,
+  disable-output-lane masks outside plain `.kind::f16`/`.kind::tf32`
+  MMA, and the 128B-with-32B-atomicity shared swizzle mode for MMA
+  operands.
 - `.kind::ti16` and `tcgen05.ld.red` (sm_107-family / sm_101a+sm_103a
   only, not sm_100).
