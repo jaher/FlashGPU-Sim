@@ -34,6 +34,7 @@ sources = [
   "integration/device_properties_test.cu",
   "integration/texture_surface_test.cu",
   "integration/cu_library_kernel_test.cu",
+  "integration/cuda_user_object_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/occupancy_limits_test.cu",
   "barrier/named_barrier_test.cu",
