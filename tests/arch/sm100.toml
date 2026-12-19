@@ -41,6 +41,7 @@ sources = [
   "integration/cluster_basic_test.cu",
   "integration/tcgen05_sparse_cta2_test.cu",
   "integration/tcgen05_sparse_narrow_block_test.cu",
+  "integration/tcgen05_ashift_zcm_ws_test.cu",
   "integration/cluster_launch_api_test.cu",
   "integration/cluster_launch_sm100_test.cu",
   "integration/cluster_launch_topology_test.cu",
@@ -116,4 +117,5 @@ sources = [
   "unit/tcgen05_cp_test.cc",
   "integration/tcgen05_cp_decompress_multicast_test.cu",
   "unit/tcgen05_sparse_narrow_block_test.cc",
+  "unit/tcgen05_ashift_zcm_ws_test.cc",
 ]

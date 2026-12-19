@@ -350,57 +350,57 @@ TEST(Tcgen05TmemTest, MmaF16KnownPatternWithAccum) {
 }
 
 TEST(Tcgen05ShapeTest, MmaShapeValidationFollowsKindAndCtaGroup) {
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 8,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 1, false, 64, 8,
                                     16),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 128,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 1, false, 128,
                                     256, 16),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 256,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 2, false, 256,
                                     16, 16),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_TF32, 1, true, 128,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_TF32, 1, true, 128,
                                     64, 16),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF4, 1, false, 128,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_MXF4, 1, false, 128,
                                     64, 64),
             nullptr);
   // M=32 is a .ws-only shape; the non-.ws form must reject it.
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 32, 64,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 1, false, 32, 64,
                                     16),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 12,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 1, false, 64, 12,
                                     16),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 64, 64,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 2, false, 64, 64,
                                     16),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 64,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_F16, 1, false, 64, 64,
                                     32),
             nullptr);
   // Block-scaled kinds have no M=64 cta_group::1 form; sparse
   // block-scaled is legal (cta_group::1 M=128, cta_group::2 M=256
   // only) with doubled logical K.
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF8F6F4, 1, false, 64,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_MXF8F6F4, 1, false, 64,
                                     64, 32),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF8F6F4, 1, true, 128,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_MXF8F6F4, 1, true, 128,
                                     64, 64),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF4, 2, true, 128, 64,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_MXF4, 2, true, 128, 64,
                                     128),
             nullptr);
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF4, 2, true, 256, 64,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_MXF4, 2, true, 256, 64,
                                     128),
             nullptr);
   // kind::i8 N granularity coarsens above 32 and with cta_group::2.
-  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 1, false, 64, 24,
+  EXPECT_EQ(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_I8, 1, false, 64, 24,
                                     32),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 1, false, 64, 40,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_I8, 1, false, 64, 40,
                                     32),
             nullptr);
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 2, false, 128, 16,
+  EXPECT_NE(tcgen05_mma_shape_error_with_k(TCGEN05_MMA_KIND_I8, 2, false, 128, 16,
                                     32),
             nullptr);
 }

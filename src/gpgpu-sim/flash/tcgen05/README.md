@@ -60,17 +60,36 @@ Current scope:
   kinds across two TMEM columns (selector assumed zero), with the
   same lane/bit pattern per column. Indices outside the PTX
   meaningful set fail closed.
-- Warp-specialized (`.ws`) `.kind::f16` MMA and collector buffers
-  (`::fill`/`::use`/`::lastuse`/`::discard`, A-stationary plain form
-  and B-stationary `.ws` form), gathered linearized as that model was
-  built and tested.
+- Warp-specialized (`.ws` / `.ws.sp`) weight-stationary MMA
+  (`cta_group::1` only, kinds f16/tf32/f8f6f4/i8, M=32/64/128, dense
+  N=64/128/256, sparse N=64/128; datapath layouts D/E/G with
+  per-segment A tiles when A is in TMEM), collector buffers
+  (`.collector::a::{fill,use,lastuse,discard}` non-.ws,
+  `.collector::b0..b3::...` .ws; kind/shape/type checked on use),
+  the nonzero zero-column-mask descriptor (submask generation,
+  column shift into physical B columns, enable bit 0 = all-zero
+  mask), and idesc bits 30-31 maximum B-reuse shift (0/8/16/32,
+  rejected outside .ws). Collector B stores the logical B after the
+  fill's shift/mask; a use must present the same shift/mask, and its
+  column shift must not exceed the idesc maximum B-reuse shift.
+- `.ashift` on the A-in-TMEM convolution forms (`mma`/`mma.sp`,
+  kinds f16/tf32/f8f6f4/i8, M=128/256; illegal with
+  `.collector::a::use`/`::fill`). PTX does not state the vacated
+  first row's value or whether TMEM itself is modified, and no
+  CUTLASS/hardware reference was found; the simulator assumption is
+  that the effective A row 0 is zero, row i takes old row i-1, the
+  last row of each CTA's TMEM is dropped (per-CTA boundary for
+  M=256 / cta_group::2), and TMEM is not modified. Sparse .ashift
+  shifts the packed A rows before metadata expansion (metadata of
+  the destination row).
 - Shared-memory operands are gathered through the matrix descriptor
   in the PTX canonical layouts (no-swizzle and 32B/64B/128B swizzle,
   LBO/SBO, K-major and MN-major for f16/tf32; K-major core-matrix
   layout for the narrow kinds). A descriptor with no swizzle and
   zero LBO/SBO selects the linearized gather the sparse/CTA-pair
-  model was built and tested against; `.ws`/collector forms always
-  gather linearized.
+  model was built and tested against. With a zero-column-mask
+  shift, the B descriptor is assumed to describe the physical
+  (shifted) columns.
 - MN-major (transposed) narrow operands are supported for 8-bit
   formats only (`.kind::f8f6f4`/`.kind::mxf8f6f4` E4M3/E5M2 and
   `.kind::i8`, transpose A and/or B, same swizzle modes; 8-bit
@@ -130,10 +149,16 @@ Model limits:
 Unsupported execution variants (parsed where noted, then rejected
 fail-closed with a named message rather than approximated):
 
-- `.ashift`, sparse or `cta_group::2` `.ws`/collector MMA,
-  disable-output-lane masks in `.ws`/collector forms, the mxf4
-  K=128 form, UE5M3 scale type, the 128-lane scale-factor layout,
-  the leading-dimension absolute-address shared-descriptor mode, and
+- Collector buffers with block-scaled kinds, `.ws` block-scaled or
+  `cta_group::2` forms (no PTX form / `cta_group::1` only),
+  disable-output-lane masks in `.ws` forms, unnumbered
+  `.collector::b::` (sm_107-family), the mxf4 K=128 form, UE5M3
+  scale type, the 128-lane scale-factor layout, the
+  leading-dimension absolute-address shared-descriptor mode, and
   the 128B-with-32B-atomicity shared swizzle mode for MMA operands.
+  The .ws.sp sparsity-metadata TMEM layout is modeled
+  segment-locally and the narrow/block-scaled sparse metadata
+  chunks 8-15 in the next TMEM column; neither mapping is
+  PTX-figure-verified.
 - `.kind::ti16` and `tcgen05.ld.red` (sm_107-family / sm_101a+sm_103a
   only, not sm_100).

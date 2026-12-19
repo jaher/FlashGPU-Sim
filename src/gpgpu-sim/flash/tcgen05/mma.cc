@@ -207,6 +207,16 @@ tcgen05_expand_sparse_a_narrow(const tcgen05_mma_descriptor_t &desc,
   return dense;
 }
 
+void tcgen05_ashift_a_rows(std::vector<uint32_t> *a, uint32_t m, uint32_t k) {
+  assert(a->size() == static_cast<size_t>(m) * k);
+  for (uint32_t row = m; row-- > 1;) {
+    for (uint32_t j = 0; j < k; ++j)
+      (*a)[row * k + j] = (*a)[(row - 1) * k + j];
+  }
+  for (uint32_t j = 0; j < k; ++j)
+    (*a)[j] = 0;
+}
+
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input_d,

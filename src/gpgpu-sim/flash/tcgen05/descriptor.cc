@@ -102,7 +102,27 @@ tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc) {
 }
 
 std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
-                                    bool sparse, uint32_t m, uint32_t n) {
+                                    bool sparse, uint32_t m, uint32_t n,
+                                    bool ws) {
+  if (ws) {
+    // .ws / .ws.sp (PTX ISA shape table): cta_group::1 only, kinds
+    // f16/tf32/f8f6f4/i8 (no block-scaled .ws), M=32/64/128, dense
+    // N=64/128/256, sparse N=64/128.
+    if (kind == TCGEN05_MMA_KIND_MXF8F6F4 || kind == TCGEN05_MMA_KIND_MXF4 ||
+        kind == TCGEN05_MMA_KIND_MXF4NVF4)
+      return "tcgen05.mma.ws has no block-scaled form";
+    if (cta_group != 1)
+      return "tcgen05.mma.ws requires cta_group::1";
+    if (m != 32 && m != 64 && m != 128)
+      return "tcgen05.mma.ws requires M=32, M=64 or M=128";
+    if (sparse) {
+      if (n != 64 && n != 128)
+        return "tcgen05.mma.ws.sp requires N=64 or N=128";
+    } else if (n != 64 && n != 128 && n != 256) {
+      return "tcgen05.mma.ws requires N=64, N=128 or N=256";
+    }
+    return "";
+  }
   // PTX Table 38 shape sets.  Non-block kinds: cta_group::1 M=64/128
   // with N in steps of 8, cta_group::2 M=128/256 with N in steps of
   // 16 (i8 has its own small-N set, below).  Block-scaled kinds:
@@ -161,13 +181,75 @@ std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
   return "";
 }
 
+tcgen05_zero_column_mask_t
+tcgen05_decode_zero_column_mask(uint64_t desc, uint32_t m, uint32_t n) {
+  if (((desc >> 36) & 0x7) != 0 || ((desc >> 62) & 0x3) != 0)
+    fail("tcgen05.mma.ws zero-column-mask descriptor reserved bits "
+         "36-38 and 62-63 must be zero");
+  tcgen05_zero_column_mask_t result;
+  result.mask.assign(n, 0);
+  result.enable = ((desc >> 39) & 0x1) != 0;
+  if (!result.enable)
+    return result; // all-zero mask, zero shift, other fields ignored
+  const uint32_t skip_span = static_cast<uint32_t>((desc >> 40) & 0xff);
+  const uint32_t use_span = static_cast<uint32_t>((desc >> 48) & 0xff);
+  result.column_shift = static_cast<uint32_t>((desc >> 56) & 0x3f);
+  const uint32_t max_shift = m == 32 ? 16 : 32;
+  if (result.column_shift > max_shift)
+    fail("tcgen05.mma.ws zero-column-mask column shift exceeds the "
+         "maximum for this M (16 for M=32, 32 otherwise)");
+  const uint32_t submasks = m == 128 ? 1 : (m == 64 ? 2 : 4);
+  if (m != 128 && m != 64 && m != 32)
+    fail("tcgen05.mma.ws zero-column-mask requires M=32, M=64 or M=128");
+  const uint32_t sub_n = n / submasks;
+  for (uint32_t i = 0; i < submasks; ++i) {
+    const uint32_t start_count =
+        static_cast<uint32_t>((desc >> (8 * i)) & 0xff);
+    uint32_t bit = static_cast<uint32_t>((desc >> (32 + i)) & 0x1);
+    // First span is shortened by start_count already-consumed LSBs;
+    // a start count covering the whole first span rolls into the
+    // following spans.
+    uint32_t remaining = (bit ? skip_span : use_span) + 1;
+    uint32_t skip_ahead = start_count;
+    while (skip_ahead >= remaining) {
+      skip_ahead -= remaining;
+      bit ^= 1;
+      remaining = (bit ? skip_span : use_span) + 1;
+    }
+    remaining -= skip_ahead;
+    for (uint32_t j = 0; j < sub_n; ++j) {
+      result.mask[i * sub_n + j] = static_cast<uint8_t>(bit);
+      if (--remaining == 0) {
+        bit ^= 1;
+        remaining = (bit ? skip_span : use_span) + 1;
+      }
+    }
+  }
+  return result;
+}
+
+namespace {
+// idesc bits 30-31: maximum B-reuse shift for .ws, encoding
+// 0/8/16/32 columns.  Nonzero outside .ws is illegal.
+uint32_t decode_max_b_reuse_shift(uint32_t idesc, bool ws) {
+  const uint32_t code = (idesc >> 30) & 0x3;
+  if (!ws && code != 0)
+    fail("tcgen05.mma maximum-shift field (idesc bits 30-31) is only "
+         "valid for .ws");
+  const uint32_t shifts[4] = {0, 8, 16, 32};
+  return shifts[code];
+}
+} // namespace
+
 tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
                                                        tcgen05_mma_kind_t kind,
                                                        unsigned cta_group,
-                                                       bool sparse) {
+                                                       bool sparse, bool ws) {
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
+  decoded.ws = ws;
+  decoded.max_b_reuse_shift = decode_max_b_reuse_shift(idesc, ws);
   decoded.sparsity_selector = static_cast<uint8_t>(idesc & 0x3);
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
   decoded.d_type = static_cast<uint8_t>((idesc >> 4) & 0x3);
@@ -193,9 +275,6 @@ tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
     fail("tcgen05.mma instruction descriptor reserved bit 23 must be zero");
   if (((idesc >> 29) & 0x1) != 0)
     fail("tcgen05.mma instruction descriptor reserved bit 29 must be zero");
-  if (((idesc >> 30) & 0x3) != 0)
-    fail("tcgen05.mma maximum-shift field is only valid for .ws, which is "
-         "not executed by this change");
   if (decoded.sparse && decoded.sparsity_selector > 1)
     fail("tcgen05.mma.sp f16/tf32 sparsity selector must be 0 or 1");
 
@@ -213,7 +292,7 @@ tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
   }
 
   const std::string shape_error =
-      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m, decoded.n);
+      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m, decoded.n, ws);
   if (!shape_error.empty()) {
     std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
                  shape_error.c_str(), decoded.m, decoded.n);
@@ -330,13 +409,16 @@ uint32_t tcgen05_narrow_format_bits(uint8_t format) {
 
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind, bool sparse) {
+                                     tcgen05_mma_kind_t kind, bool sparse,
+                                     bool ws) {
   if (kind != TCGEN05_MMA_KIND_F8F6F4 && kind != TCGEN05_MMA_KIND_I8)
     fail("tcgen05_decode_narrow_mma_descriptor: kind must be f8f6f4 "
          "or i8");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
+  decoded.ws = ws;
+  decoded.max_b_reuse_shift = decode_max_b_reuse_shift(idesc, ws);
   decoded.sparsity_selector = static_cast<uint8_t>(idesc & 0x3);
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
   decoded.saturate = ((idesc >> 3) & 0x1) != 0;
@@ -369,11 +451,8 @@ tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
   if (((idesc >> 29) & 0x1) != 0)
     fail("tcgen05.mma instruction descriptor reserved bit 29 must be "
          "zero");
-  if (((idesc >> 30) & 0x3) != 0)
-    fail("tcgen05.mma maximum-shift field is only valid for .ws");
-  const std::string shape_error =
-      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
-                              decoded.n);
+  const std::string shape_error = tcgen05_mma_shape_error(
+      kind, cta_group, sparse, decoded.m, decoded.n, ws);
   if (!shape_error.empty()) {
     std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
                  shape_error.c_str(), decoded.m, decoded.n);
@@ -741,7 +820,8 @@ uint32_t tcgen05_mma_dense_k(tcgen05_mma_kind_t kind) {
   }
 }
 
-const char *tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
+const char *tcgen05_mma_shape_error_with_k(tcgen05_mma_kind_t kind,
+                                           unsigned cta_group,
                                     bool sparse, uint32_t m, uint32_t n,
                                     uint32_t k) {
   const uint32_t dense_k = tcgen05_mma_dense_k(kind);
@@ -835,6 +915,11 @@ tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
 }
 
 tcgen05_layout_t tcgen05_mma_layout(const tcgen05_mma_descriptor_t &desc) {
+  if (desc.ws) {
+    if (desc.m == 128)
+      return TCGEN05_LAYOUT_D;
+    return desc.m == 64 ? TCGEN05_LAYOUT_E : TCGEN05_LAYOUT_G;
+  }
   if (desc.cta_group == 2) {
     if (desc.m == 256)
       return TCGEN05_LAYOUT_A;
@@ -861,6 +946,14 @@ tcgen05_tmem_cell_t tcgen05_d_cell(tcgen05_layout_t layout, uint32_t n_dim,
   case TCGEN05_LAYOUT_B: { // 64 rows/CTA, N/2 columns, N halves stacked
     const uint32_t half = n_dim / 2;
     return tcgen05_tmem_cell_t{m_local + 64 * (n / half), n % half};
+  }
+  case TCGEN05_LAYOUT_E: { // .ws M=64: N halves stacked on lane halves
+    const uint32_t half = n_dim / 2;
+    return tcgen05_tmem_cell_t{m_local + 64 * (n / half), n % half};
+  }
+  case TCGEN05_LAYOUT_G: { // .ws M=32: N quarters on lane quarters
+    const uint32_t quarter = n_dim / 4;
+    return tcgen05_tmem_cell_t{m_local + 32 * (n / quarter), n % quarter};
   }
   case TCGEN05_LAYOUT_C: // 64 rows/CTA, half lanes, N columns
   case TCGEN05_LAYOUT_F: // 64 rows, half lanes, N columns
