@@ -89,13 +89,6 @@ bool wgmma_dispatch_debug_take_slot() {
   return true;
 }
 
-[[noreturn]] void fail_unsupported_sparse_wgmma() {
-  fprintf(stderr,
-          "GPGPU-Sim ERROR: sparse WGMMA is not functionally supported\n");
-  fflush(stderr);
-  std::abort();
-}
-
 unsigned wgmma_warp_base_tid(core_t *core, const warp_inst_t &inst) {
   if (core->get_gpu()->is_functional_sim())
     return inst.warp_id_func() * core->get_warp_size();
@@ -573,7 +566,8 @@ wgmma_imm_operands_t wgmma_parse_imm_operands(const ptx_instruction *pI,
 void tensor_wgmma_impl(const ptx_instruction *pI, core_t *core,
                        warp_inst_t &inst) {
   if (pI->is_wgmma_sparse()) {
-    fail_unsupported_sparse_wgmma();
+    wgmma_mma_async_sp_impl(pI, core, inst);
+    return;
   }
 
   int accumulator_type = wgmma_scalar_type_at(pI, 0, F32_TYPE);
@@ -636,14 +630,6 @@ void tensor_wgmma_impl(const ptx_instruction *pI, core_t *core,
 void wgmma_mma_async_impl(const ptx_instruction *pI, core_t *core,
                           warp_inst_t &inst) {
   tensor_wgmma_impl(pI, core, inst);
-}
-
-void wgmma_mma_async_sp_impl(const ptx_instruction *pI, core_t *core,
-                             warp_inst_t &inst) {
-  (void)pI;
-  (void)core;
-  (void)inst;
-  fail_unsupported_sparse_wgmma();
 }
 
 void wgmma_fence_impl(const ptx_instruction *pI, core_t *core,

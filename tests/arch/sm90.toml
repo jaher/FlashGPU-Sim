@@ -80,6 +80,7 @@ sources = [
   "wgmma/wgmma_fp8_test.cu",
   "wgmma/wgmma_s8_test.cu",
   "wgmma/wgmma_tf32_test.cu",
+  "wgmma/wgmma_sparse_test.cu",
   "wgmma/wgmma_wide_n_test.cu",
 
   # FlashAttention build variants.

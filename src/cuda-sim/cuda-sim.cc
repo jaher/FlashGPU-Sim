@@ -849,6 +849,8 @@ void ptx_instruction::set_mul_div_or_other_archop() {
           break;
         case MMA_OP:
         case TENSOR_MMA_OP:
+        case TENSOR_MMA_SP_OP:
+        case TENSOR_MMA_SP_ORDERED_METADATA_OP:
         case WGMMA_MMA_ASYNC_OP:
         case WGMMA_MMA_ASYNC_SP_OP:
           sp_op = TENSOR__OP;
@@ -892,6 +894,8 @@ void ptx_instruction::set_mul_div_or_other_archop() {
           break;
         case MMA_OP:
         case TENSOR_MMA_OP:
+        case TENSOR_MMA_SP_OP:
+        case TENSOR_MMA_SP_ORDERED_METADATA_OP:
         case WGMMA_MMA_ASYNC_OP:
         case WGMMA_MMA_ASYNC_SP_OP:
           sp_op = TENSOR__OP;
@@ -924,6 +928,8 @@ void ptx_instruction::set_mul_div_or_other_archop() {
           break;
         case MMA_OP:
         case TENSOR_MMA_OP:
+        case TENSOR_MMA_SP_OP:
+        case TENSOR_MMA_SP_ORDERED_METADATA_OP:
         case WGMMA_MMA_ASYNC_OP:
         case WGMMA_MMA_ASYNC_SP_OP:
           sp_op = TENSOR__OP;
@@ -1641,6 +1647,8 @@ void ptx_instruction::set_opcode_and_latency() {
     }
     case MMA_OP:
     case TENSOR_MMA_OP:
+    case TENSOR_MMA_SP_OP:
+    case TENSOR_MMA_SP_ORDERED_METADATA_OP:
       {
         int shape_idx = 0;
 
@@ -2687,6 +2695,8 @@ static unsigned get_tex_datasize(const ptx_instruction *pI,
 int tensorcore_op(int inst_opcode) {
   if ((inst_opcode == MMA_OP) || (inst_opcode == MMA_LD_OP) ||
       (inst_opcode == MMA_ST_OP) || (inst_opcode == TENSOR_MMA_OP) ||
+      (inst_opcode == TENSOR_MMA_SP_OP) ||
+      (inst_opcode == TENSOR_MMA_SP_ORDERED_METADATA_OP) ||
       (inst_opcode == TENSOR_MMA_LD_OP) || (inst_opcode == TENSOR_MMA_ST_OP) ||
       (inst_opcode == WGMMA_MMA_ASYNC_OP) ||
       (inst_opcode == WGMMA_MMA_ASYNC_SP_OP) ||
@@ -2781,6 +2791,7 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
     op_classification = CLASSIFICATION;              \
     break;
 using flash_gpgpu_sim::tensor_mma_impl;
+using flash_gpgpu_sim::tensor_mma_sp_impl;
 using flash_gpgpu_sim::tensor_mma_ld_impl;
 using flash_gpgpu_sim::tensor_mma_st_impl;
 using flash_gpgpu_sim::setmaxnreg_impl;
