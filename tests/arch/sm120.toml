@@ -102,6 +102,7 @@ sources = [
   "integration/device_properties_test.cu",
   "integration/tcgen05_cp_decompress_multicast_test.cu",
   "integration/texture_surface_test.cu",
+  "integration/cu_library_kernel_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/occupancy_limits_test.cu",
   "integration/ldst_matrix_test.cu",
