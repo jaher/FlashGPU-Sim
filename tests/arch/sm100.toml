@@ -38,6 +38,7 @@ sources = [
   "integration/cuda_user_object_test.cu",
   "integration/cuda_managed_memory_test.cu",
   "integration/driver_api_core_test.cu",
+  "integration/driver_memcpy_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/occupancy_limits_test.cu",
   "barrier/named_barrier_test.cu",
