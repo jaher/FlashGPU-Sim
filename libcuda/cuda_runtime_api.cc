@@ -401,6 +401,8 @@ typedef std::map<unsigned, CUevent_st *> event_tracker_t;
 int CUevent_st::m_next_event_uid;
 event_tracker_t g_timer_events;
 
+#include "cuda_graph.inc"
+
 extern int cuobjdump_lex_init(yyscan_t *scanner);
 extern void cuobjdump_set_in(FILE *_in_str, yyscan_t yyscanner);
 extern int cuobjdump_parse(yyscan_t scanner, struct cuobjdump_parser *parser,
@@ -1338,6 +1340,42 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
     }
   }
 
+  {
+    // Stream capture: record the launch as a kernel node instead of
+    // enqueueing it.  Argument bytes are deep-copied from the packed
+    // launch configuration, so repeated graph launches are independent
+    // of the caller's argument storage.
+    CaptureSession *capture_session = nullptr;
+    cudaError_t capture_error =
+        capture_gate((cudaStream_t)stream, "kernel launch", &capture_session);
+    if (capture_error != cudaSuccess) {
+      ctx->api->g_cuda_launch_stack.pop_back();
+      return g_last_cudaError = capture_error;
+    }
+    if (capture_session) {
+      std::lock_guard<std::mutex> guard(registry().lock);
+      Node *node = add_node_locked(capture_session->graph,
+                                   cudaGraphNodeTypeKernel, {});
+      node->func = hostFun;
+      node->grid_dim = config.grid_dim();
+      node->block_dim = config.block_dim();
+      node->shared_mem = (unsigned)config.shared_mem();
+      node->has_cluster = cluster_launch;
+      node->cluster_dim = cluster_dim;
+      for (const gpgpu_ptx_sim_arg &arg : config.get_args()) {
+        KernelArg copied;
+        copied.offset = arg.m_offset;
+        copied.bytes.resize(arg.m_nbytes);
+        if (arg.m_nbytes) memcpy(copied.bytes.data(), arg.m_start, arg.m_nbytes);
+        node->args.push_back(std::move(copied));
+      }
+      node->rebuild_arg_ptrs();
+      capture_advance_locked(capture_session, (cudaStream_t)stream, node);
+      ctx->api->g_cuda_launch_stack.pop_back();
+      return g_last_cudaError = cudaSuccess;
+    }
+  }
+
   kernel_info_t *grid = NULL;
   if (sass_functional) {
     grid = new kernel_info_t(config.grid_dim(), config.block_dim(),
@@ -1453,6 +1491,10 @@ cudaError_t cudaMallocInternal(void **devPtr, size_t size,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaMalloc");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+  }
   CUctx_st *context = GPGPUSim_Context(ctx);
   *devPtr = context->get_device()->get_gpgpu()->gpu_malloc(size);
   if (g_debug_execution >= 3) {
@@ -1518,6 +1560,10 @@ cudaMallocPitchInternal(void **devPtr, size_t *pitch, size_t width,
   }
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
+  }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaMallocPitch");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   }
   unsigned malloc_width_inbytes = width;
   printf("GPGPU-Sim PTX: cudaMallocPitch (width = %d)\n", malloc_width_inbytes);
@@ -1647,6 +1693,10 @@ cudaMemcpyInternal(void *dst, const void *src, size_t count,
   }
   // CUctx_st *context = GPGPUSim_Context();
   // gpgpu_t *gpu = context->get_device()->get_gpgpu();
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaMemcpy");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+  }
   if (g_debug_execution >= 3)
     printf("GPGPU-Sim PTX: cudaMemcpy(): devPtr = %p\n", dst);
   if (kind == cudaMemcpyHostToDevice)
@@ -1851,6 +1901,24 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolInternal(
   if (resolved != cudaSuccess) return g_last_cudaError = resolved;
   if (count == 0) return g_last_cudaError = cudaSuccess;
   stream = normalize_legacy_stream(stream);
+  {
+    // Captured symbol copies become plain memcpy nodes to the resolved
+    // symbol address (as the SASS path below already copies); without
+    // this they would execute immediately underneath a capture.
+    CaptureSession *capture_session = nullptr;
+    cudaError_t capture_error =
+        capture_gate(stream, "cudaMemcpyToSymbolAsync", &capture_session);
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+    if (capture_session) {
+      std::lock_guard<std::mutex> guard(registry().lock);
+      Node *node = add_node_locked(capture_session->graph,
+                                   cudaGraphNodeTypeMemcpy, {});
+      make_memcpy_1d(node, reinterpret_cast<void *>(address + offset), src,
+                     count, kind);
+      capture_advance_locked(capture_session, stream, node);
+      return g_last_cudaError = cudaSuccess;
+    }
+  }
   if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
     return cudaMemcpyAsyncInternal(
         reinterpret_cast<void *>(address + offset), src, count, kind, stream,
@@ -1890,6 +1958,22 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbolInternal(
   if (resolved != cudaSuccess) return g_last_cudaError = resolved;
   if (count == 0) return g_last_cudaError = cudaSuccess;
   stream = normalize_legacy_stream(stream);
+  {
+    CaptureSession *capture_session = nullptr;
+    cudaError_t capture_error =
+        capture_gate(stream, "cudaMemcpyFromSymbolAsync", &capture_session);
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+    if (capture_session) {
+      std::lock_guard<std::mutex> guard(registry().lock);
+      Node *node = add_node_locked(capture_session->graph,
+                                   cudaGraphNodeTypeMemcpy, {});
+      make_memcpy_1d(node, dst,
+                     reinterpret_cast<const void *>(address + offset), count,
+                     kind);
+      capture_advance_locked(capture_session, stream, node);
+      return g_last_cudaError = cudaSuccess;
+    }
+  }
   if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
     return cudaMemcpyAsyncInternal(
         dst, reinterpret_cast<const void *>(address + offset), count, kind,
@@ -1915,7 +1999,12 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  stream = normalize_legacy_stream(stream);
   if (kind == cudaMemcpyDefault) {
+    // Resolve against the simulator address map (not a bare threshold:
+    // ASLR host pointers sit above the heap) before capture, so a captured
+    // node carries the concrete direction and host-to-host fails here
+    // instead of being misclassified at graph launch.
     const bool src_device = is_device_pointer(ctx, src);
     const bool dst_device = is_device_pointer(ctx, dst);
     if (src_device && dst_device)
@@ -1926,6 +2015,28 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
       kind = cudaMemcpyHostToDevice;
     else
       return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  {
+    CaptureSession *capture_session = nullptr;
+    cudaError_t capture_error =
+        capture_gate(stream, "cudaMemcpyAsync", &capture_session);
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+    if (capture_session) {
+      if (kind != cudaMemcpyHostToDevice &&
+          kind != cudaMemcpyDeviceToHost &&
+          kind != cudaMemcpyDeviceToDevice) {
+        std::lock_guard<std::mutex> guard(registry().lock);
+        invalidate_locked(capture_session, "unsupported cudaMemcpyAsync kind");
+        return fail(kNotSupported,
+                    "captured cudaMemcpyAsync kind is not supported");
+      }
+      std::lock_guard<std::mutex> guard(registry().lock);
+      Node *node = add_node_locked(capture_session->graph,
+                                   cudaGraphNodeTypeMemcpy, {});
+      make_memcpy_1d(node, dst, src, count, kind);
+      capture_advance_locked(capture_session, stream, node);
+      return g_last_cudaError = cudaSuccess;
+    }
   }
   struct CUstream_st *s = gpgpusim_stream(stream);
   // Initialize before touching g_stream_manager: it is NULL until the
@@ -1944,6 +2055,10 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
       ctx->the_gpgpusim->g_stream_manager->push(
           stream_operation((size_t)src, (size_t)dst, count, s));
       break;
+    case cudaMemcpyDefault: {
+      cudaMemcpyKind resolved = resolve_kind(kind, dst, src);
+      return cudaMemcpyAsyncInternal(dst, src, count, resolved, stream, ctx);
+    }
     default:
       return g_last_cudaError = cudaErrorInvalidMemcpyDirection;
   }
@@ -2007,6 +2122,10 @@ __host__ cudaError_t CUDARTAPI cudaMemsetInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaMemset");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+  }
   GPGPUSim_Context(ctx);
   // Queue on stream zero like cudaMemcpyInternal: pushing a stream-zero
   // operation waits for previously issued work, so the memset cannot be
@@ -2028,9 +2147,30 @@ cudaMemsetAsyncInternal(void *mem, int c, size_t count, cudaStream_t stream = 0,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  stream = normalize_legacy_stream(stream);
+  CaptureSession *capture_session = nullptr;
+  cudaError_t capture_error =
+      capture_gate(stream, "cudaMemsetAsync", &capture_session);
+  if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+  if (capture_session) {
+    std::lock_guard<std::mutex> guard(registry().lock);
+    Node *node =
+        add_node_locked(capture_session->graph, cudaGraphNodeTypeMemset, {});
+    node->memset_params.dst = mem;
+    node->memset_params.pitch = count;
+    node->memset_params.value = (unsigned int)(c & 0xff);
+    node->memset_params.elementSize = 1;
+    node->memset_params.width = count;
+    node->memset_params.height = 1;
+    capture_advance_locked(capture_session, stream, node);
+    return g_last_cudaError = cudaSuccess;
+  }
   GPGPUSim_Context(ctx);
-  ctx->the_gpgpusim->g_stream_manager->push(
-      stream_operation((size_t)mem, c, count, gpgpusim_stream(stream)));
+  // Stream-ordered: enqueue behind prior work on the stream instead of
+  // writing device memory immediately from the host thread.
+  stream_operation op((size_t)mem, c, 1, count, gpgpusim_stream(stream),
+                      true);
+  ctx->the_gpgpusim->g_stream_manager->push(op);
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -2735,6 +2875,9 @@ __host__ cudaError_t CUDARTAPI cudaStreamCreateInternal(
     announce_call(__my_func__);
   }
   printf("GPGPU-Sim PTX: cudaStreamCreate\n");
+  // Stream creation may be the first CUDA call (common in graph-capture
+  // code); the stream manager only exists after device initialization.
+  GPGPUSim_Context(ctx);
 #if (CUDART_VERSION >= 3000)
   *stream = new struct CUstream_st();
   ctx->the_gpgpusim->g_stream_manager->add_stream(*stream);
@@ -2783,6 +2926,10 @@ __host__ cudaError_t CUDARTAPI cudaStreamSynchronizeInternal(
   }
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
+  }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaStreamSynchronize");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   }
 #if (CUDART_VERSION >= 3000)
   GPGPUSim_Context(ctx);
@@ -2962,7 +3109,24 @@ __host__ cudaError_t CUDARTAPI cudaEventRecordInternal(
   }
   CUevent_st *e = get_event(event);
   if (!e) return g_last_cudaError = cudaErrorUnknown;
+  stream = normalize_legacy_stream(stream);
+  {
+    CaptureSession *capture_session = nullptr;
+    cudaError_t capture_error =
+        capture_gate(stream, "cudaEventRecord", &capture_session);
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
+    if (capture_session) {
+      std::lock_guard<std::mutex> guard(registry().lock);
+      Node *node = add_node_locked(capture_session->graph,
+                                   cudaGraphNodeTypeEventRecord, {});
+      node->event = event;
+      capture_advance_locked(capture_session, stream, node);
+      capture_session->event_nodes[event] = node;
+      return g_last_cudaError = cudaSuccess;
+    }
+  }
   struct CUstream_st *s = gpgpusim_stream(stream);
+  GPGPUSim_Context(ctx);
   stream_operation op(e, s);
   e->issue();
   ctx->the_gpgpusim->g_stream_manager->push(op);
@@ -2989,12 +3153,113 @@ __host__ cudaError_t CUDARTAPI cudaStreamWaitEventInternal(
         "GPGPU-Sim API: Error at cudaStreamWaitEvent. Event is not created "
         ".\n");
     return g_last_cudaError = cudaErrorInvalidResourceHandle;
-  } else if (e->num_issued() == 0) {
+  } else if (e->num_issued() == 0 && t_replay_depth > 0) {
     printf(
         "GPGPU-Sim API: Warning: cudaEventRecord has not been called on event "
         "before calling cudaStreamWaitEvent.\nNothin    g to be done.\n");
     return g_last_cudaError = cudaSuccess;
   }
+  stream = normalize_legacy_stream(stream);
+  if (t_replay_depth == 0) {
+    std::lock_guard<std::mutex> guard(registry().lock);
+    // Fork: waiting on an event recorded inside a capture joins this
+    // stream to that capture.  Join: the origin stream waiting on an
+    // event recorded on a joined stream merges that stream back.
+    CaptureSession *event_session = nullptr;
+    Node *event_node = nullptr;
+    for (CaptureSession *active : registry().sessions) {
+      auto it = active->event_nodes.find(event);
+      if (it != active->event_nodes.end()) {
+        event_session = active;
+        event_node = it->second;
+        break;
+      }
+    }
+    CaptureSession *stream_session =
+        stream ? session_for_locked(stream) : nullptr;
+    if (event_session && !stream) {
+      // The legacy default stream cannot join a capture; waiting on it
+      // is an implicit synchronization against the captured work.
+      invalidate_locked(event_session,
+                        "cudaStreamWaitEvent on the legacy default stream "
+                        "for an event recorded in a capture");
+      return fail(kCaptureImplicit,
+                  "legacy default stream cannot wait on an event recorded "
+                  "in a capture");
+    }
+    if (event_session && stream && !stream_session) {
+      if (event_session->invalidated)
+        return g_last_cudaError = kCaptureInvalidated;
+      CaptureSession::StreamState &state = event_session->streams[stream];
+      state.frontier = {event_node};
+      state.joined = true;
+      registry().captures[stream] = event_session;
+      return g_last_cudaError = cudaSuccess;
+    }
+    if (stream_session) {
+      if (stream_session->invalidated)
+        return g_last_cudaError = kCaptureInvalidated;
+      if (event_session == stream_session) {
+        // Dependency on a node already in this graph.
+        CaptureSession::StreamState &state =
+            stream_session->streams[stream];
+        if (std::find(state.pending.begin(), state.pending.end(),
+                      event_node) == state.pending.end())
+          state.pending.push_back(event_node);
+        // If the event was recorded on a joined stream and this is the
+        // origin, that stream has now joined back.
+        if (stream == stream_session->origin) {
+          for (auto it = stream_session->streams.begin();
+               it != stream_session->streams.end();) {
+            if (it->first != stream && it->second.joined &&
+                !it->second.frontier.empty() &&
+                it->second.frontier.back() == event_node) {
+              registry().captures.erase(it->first);
+              it = stream_session->streams.erase(it);
+            } else {
+              ++it;
+            }
+          }
+        }
+        return g_last_cudaError = cudaSuccess;
+      }
+      if (event_session) {
+        invalidate_locked(stream_session,
+                          "cudaStreamWaitEvent on an event from another "
+                          "capture");
+        return fail(kCaptureMerge,
+                    "cannot wait on an event recorded in a different "
+                    "capture sequence");
+      }
+      // Event recorded outside the capture: an external wait node.
+      Node *node = add_node_locked(stream_session->graph,
+                                   cudaGraphNodeTypeWaitEvent, {});
+      node->event = event;
+      capture_advance_locked(stream_session, stream, node);
+      return g_last_cudaError = cudaSuccess;
+    }
+    if (!event_session) {
+      // Waiting on a non-capturing stream while a capture is in progress
+      // is work on that stream: same isolation rule as capture_gate
+      // (mirrored here because the registry lock is already held).
+      for (CaptureSession *active : registry().sessions) {
+        if (active->mode == cudaStreamCaptureModeRelaxed) continue;
+        if (t_capture_mode == cudaStreamCaptureModeRelaxed) continue;
+        if (active->mode == cudaStreamCaptureModeThreadLocal &&
+            active->owner != std::this_thread::get_id())
+          continue;
+        if (t_capture_mode == cudaStreamCaptureModeThreadLocal &&
+            active->owner != std::this_thread::get_id())
+          continue;
+        invalidate_locked(active, "cudaStreamWaitEvent");
+        return fail(kCaptureIsolation,
+                    "work submitted to a non-capturing stream during "
+                    "stream capture; use cudaStreamCaptureModeRelaxed or "
+                    "join the stream to the capture with an event");
+      }
+    }
+  }
+  GPGPUSim_Context(ctx);
   if (!gpgpusim_stream(stream)) {
     ctx->the_gpgpusim->g_stream_manager->pushCudaStreamWaitEventToAllStreams(
         e, flags);
@@ -3047,6 +3312,10 @@ cudaDeviceSynchronizeInternal(gpgpu_context *gpgpu_ctx = NULL) {
   }
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
+  }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaDeviceSynchronize");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   }
   // Blocks until the device has completed all preceding requested tasks
   ctx->synchronize();
@@ -3152,6 +3421,10 @@ __host__ cudaError_t CUDARTAPI cudaMallocArray(
 __host__ cudaError_t CUDARTAPI cudaFree(void *devPtr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
+  }
+  {
+    cudaError_t capture_error = capture_unsafe_gate("cudaFree");
+    if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   }
   // TODO...  manage g_global_mem space?
   return g_last_cudaError = cudaSuccess;
@@ -3356,8 +3629,13 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *dst, size_t dpitch,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  for (size_t row = 0; row < height; row++) {
+    cudaError_t error = cudaMemcpyAsyncInternal(
+        (char *)dst + row * dpitch, (const char *)src + row * spitch, width,
+        kind, stream);
+    if (error != cudaSuccess) return error;
+  }
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpy2DToArrayAsync(
@@ -3858,11 +4136,6 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream) {
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream) {
-  return cudaStreamSynchronizeInternal(stream);
-}
-
-__host__ cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(
-    cudaStream_t stream) {
   return cudaStreamSynchronizeInternal(stream);
 }
 
@@ -9214,10 +9487,10 @@ extern "C" CUresult CUDAAPI cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr,
 }
 
 namespace {
-// cudaErrorNotSupported (801) and cudaErrorStreamCaptureUnsupported (900)
-// postdate the vendored headers; spell them numerically.
+// cudaErrorNotSupported (801) postdates the vendored headers; spell it
+// numerically.  (Capture error codes live with the graph machinery in
+// cuda_graph.inc.)
 const cudaError_t kErrorNotSupported = (cudaError_t)801;
-const cudaError_t kErrorStreamCaptureUnsupported = (cudaError_t)900;
 
 struct mem_pool_state {
   unsigned long long release_threshold = ~0ULL;
@@ -9260,16 +9533,6 @@ extern "C" {
   fflush(stdout); \
   abort(); \
   return cudaSuccess;
-
-__host__ cudaError_t CUDARTAPI cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode) {
-  if (!mode) return g_last_cudaError = cudaErrorInvalidValue;
-  static thread_local enum cudaStreamCaptureMode current =
-      cudaStreamCaptureModeGlobal;
-  enum cudaStreamCaptureMode previous = current;
-  current = *mode;
-  *mode = previous;
-  return g_last_cudaError = cudaSuccess;
-}
 
 __host__ cudaError_t CUDARTAPI cudaDeviceGetDefaultMemPool(cudaMemPool_t *memPool, int device) {
   (void)device;
@@ -9338,19 +9601,15 @@ __host__ cudaError_t CUDARTAPI cudaMemPoolTrimTo(cudaMemPool_t memPool, size_t m
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream, enum cudaStreamCaptureStatus *pCaptureStatus) {
-  (void)stream;
-  if (!pCaptureStatus) return g_last_cudaError = cudaErrorInvalidValue;
-  *pCaptureStatus = cudaStreamCaptureStatusNone;
-  return g_last_cudaError = cudaSuccess;
-}
-
 // Stream-ordered allocation (CUDA 11.2+). The simulator's device allocator
 // is a bump allocator whose allocations are never reused (cudaFree is a
 // no-op), so an allocation is valid immediately and stays valid for every
 // stream: stream ordering is trivially satisfied without modeling the
 // memory pool. Reuse-after-free timing effects of a real pool are not
-// modeled, matching cudaMalloc/cudaFree.
+// modeled, matching cudaMalloc/cudaFree. During stream capture this
+// fails closed via cudaMallocInternal's capture-unsafe gate (graph
+// memory-alloc nodes are not modeled), rather than allocating
+// immediately underneath the capture.
 __host__ cudaError_t CUDARTAPI cudaMallocAsync(void **devPtr, size_t size,
                                                cudaStream_t hStream) {
   (void)hStream;
@@ -9379,7 +9638,9 @@ __host__ cudaError_t CUDARTAPI cudaMallocAsync_ptsz(void **devPtr, size_t size,
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *dst, int dstDevice, const void *src, int srcDevice, size_t count, cudaStream_t stream __dv(0)) {
   if (dstDevice != srcDevice)
-    return g_last_cudaError = kErrorNotSupported;
+    return fail(kNotSupported,
+                "cudaMemcpyPeerAsync across devices is not supported "
+                "(single simulated device)");
   return cudaMemcpyAsyncInternal(dst, src, count, cudaMemcpyDeviceToDevice,
                                  stream);
 }
@@ -9415,81 +9676,6 @@ __host__ cudaError_t CUDARTAPI cudaIpcCloseMemHandle(void *devPtr) {
 
 __host__ __cudart_builtin__ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop, int device) {
   return cudaGetDevicePropertiesInternal(prop, device);
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph, const char *path, unsigned int flags) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t graphExec) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *numNodes) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags __dv(0)) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphInstantiateWithFlags(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags __dv(0)) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
-    cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
-    size_t *pNumDependencies) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaUserObjectCreate(
-    cudaUserObject_t *object_out, void *ptr, cudaHostFn_t destroy,
-    unsigned int initialRefcount, unsigned int flags) {
-  return g_last_cudaError = kErrorNotSupported;
-}
-
-typedef void (CUDART_CB *cudaStreamCallback_t)(cudaStream_t stream, cudaError_t status, void *userData);
-
-__host__ cudaError_t CUDARTAPI cudaStreamAddCallback(cudaStream_t stream,
-        cudaStreamCallback_t callback, void *userData, unsigned int flags) {
-  if (!callback || flags != 0)
-    return g_last_cudaError = cudaErrorInvalidValue;
-  gpgpu_context *ctx = GPGPU_Context();
-  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
-      (void *)callback, userData, true, (struct CUstream_st *)stream));
-  return g_last_cudaError = cudaSuccess;
-}
-
-__host__ cudaError_t CUDARTAPI cudaStreamBeginCapture(cudaStream_t stream, enum cudaStreamCaptureMode mode) {
-  (void)stream; (void)mode;
-  // Graph capture is not modeled; fail explicitly instead of aborting so
-  // callers can fall back to uncaptured execution.
-  return g_last_cudaError = kErrorStreamCaptureUnsupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *pGraph) {
-  (void)stream;
-  if (pGraph) *pGraph = NULL;
-  return g_last_cudaError = kErrorStreamCaptureUnsupported;
-}
-
-__host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out, unsigned long long *id_out __dv(0), cudaGraph_t *graph_out __dv(0), const cudaGraphNode_t **dependencies_out __dv(0), size_t *numDependencies_out __dv(0)) {
-  (void)stream;
-  if (captureStatus_out) *captureStatus_out = cudaStreamCaptureStatusNone;
-  if (id_out) *id_out = 0;
-  if (graph_out) *graph_out = NULL;
-  if (dependencies_out) *dependencies_out = NULL;
-  if (numDependencies_out) *numDependencies_out = 0;
-  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
@@ -9706,21 +9892,6 @@ CUresult CUDAAPI cuLaunchKernelEx_ptsz(const cu_launch_config_compat *config,
 }
 #endif
 
-__host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *userData) {
-  if (!fn) return g_last_cudaError = cudaErrorInvalidValue;
-  gpgpu_context *ctx = GPGPU_Context();
-  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
-      (void *)fn, userData, false, (struct CUstream_st *)stream));
-  return g_last_cudaError = cudaSuccess;
-}
-
-__host__ cudaError_t CUDARTAPI cudaMemcpyPeer(void *dst, int dstDevice,
-                                              const void *src, int srcDevice,
-                                              size_t count) {
-  if (dstDevice != srcDevice) return g_last_cudaError = kErrorNotSupported;
-  return cudaMemcpyAsyncInternal(dst, src, count, cudaMemcpyDeviceToDevice, 0);
-}
-
 __host__ cudaError_t CUDARTAPI cudaMemPoolCreate(
     cudaMemPool_t *memPool, const struct cudaMemPoolProps *poolProps) {
   if (!memPool || !poolProps) return g_last_cudaError = cudaErrorInvalidValue;
@@ -9774,7 +9945,8 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t hStream,
 __host__ cudaError_t CUDARTAPI cudaStreamGetId(cudaStream_t hStream,
                                                unsigned long long *streamId) {
   if (!streamId) return g_last_cudaError = cudaErrorInvalidValue;
-  *streamId = hStream ? ((struct CUstream_st *)hStream)->get_uid() : 0;
+  struct CUstream_st *s = gpgpusim_stream(hStream);
+  *streamId = s ? s->get_uid() : 0;
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -9818,25 +9990,9 @@ __host__ cudaError_t CUDARTAPI cudaDeviceSetSharedMemConfig(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
-    const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
-  if (!p) return g_last_cudaError = cudaErrorInvalidValue;
-  for (size_t z = 0; z < p->extent.depth; z++) {
-    for (size_t y = 0; y < p->extent.height; y++) {
-      const char *src = (const char *)p->srcPtr.ptr +
-                        z * p->srcPtr.pitch * p->srcPtr.ysize +
-                        y * p->srcPtr.pitch;
-      char *dst = (char *)p->dstPtr.ptr +
-                  z * p->dstPtr.pitch * p->dstPtr.ysize + y * p->dstPtr.pitch;
-      cudaError_t err = cudaMemcpyAsyncInternal(dst, src, p->extent.width,
-                                                p->kind, stream);
-      if (err != cudaSuccess) return err;
-    }
-  }
-  return g_last_cudaError = cudaSuccess;
-}
-
 __host__ cudaError_t CUDARTAPI cudaMemcpy3D(const struct cudaMemcpy3DParms *p) {
+  cudaError_t capture_error = capture_unsafe_gate("cudaMemcpy3D");
+  if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   cudaError_t err = cudaMemcpy3DAsync(p, 0);
   if (err != cudaSuccess) return err;
   gpgpu_context *ctx = GPGPU_Context();
@@ -9859,22 +10015,11 @@ __host__ cudaError_t CUDARTAPI cudaMalloc3D(struct cudaPitchedPtr *pitchedDevPtr
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemset2DAsync(void *devPtr, size_t pitch,
-                                                 int value, size_t width,
-                                                 size_t height,
-                                                 cudaStream_t stream) {
-  (void)stream;
-  for (size_t y = 0; y < height; y++) {
-    cudaError_t err =
-        cudaMemsetInternal((char *)devPtr + y * pitch, value, width);
-    if (err != cudaSuccess) return err;
-  }
-  return g_last_cudaError = cudaSuccess;
-}
-
 __host__ cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitchedDevPtr,
                                             int value,
                                             struct cudaExtent extent) {
+  cudaError_t capture_error = capture_unsafe_gate("cudaMemset3D");
+  if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   for (size_t z = 0; z < extent.depth; z++) {
     char *slice = (char *)pitchedDevPtr.ptr +
                   z * pitchedDevPtr.pitch * pitchedDevPtr.ysize;
@@ -9883,13 +10028,6 @@ __host__ cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitchedDevPtr,
     if (err != cudaSuccess) return err;
   }
   return g_last_cudaError = cudaSuccess;
-}
-
-__host__ cudaError_t CUDARTAPI cudaMemset3DAsync(
-    struct cudaPitchedPtr pitchedDevPtr, int value, struct cudaExtent extent,
-    cudaStream_t stream) {
-  (void)stream;
-  return cudaMemset3D(pitchedDevPtr, value, extent);
 }
 
 #undef cuda_error_not_impl

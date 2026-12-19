@@ -31,6 +31,7 @@
 #include "cuda-sim/cuda-sim.h"
 #include "gpgpu-sim/gpu-sim.h"
 #include "gpgpusim_entrypoint.h"
+#include <vector>
 
 unsigned CUstream_st::sm_next_stream_uid = 0;
 
@@ -156,11 +157,21 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
       gpu->memcpy_gpu_to_gpu(m_device_address_dst, m_device_address_src, m_cnt);
       m_stream->record_next_done();
       break;
-    case stream_memset:
+    case stream_memset: {
       if (g_debug_execution >= 3) printf("memset\n");
-      gpu->gpu_memset(m_device_address_dst, m_memset_value, m_cnt);
+      if (m_memset_element_size == 1) {
+        gpu->gpu_memset(m_device_address_dst, m_memset_value, m_cnt);
+      } else {
+        // Repeating 2/4-byte pattern (cudaGraph memset node elementSize).
+        std::vector<unsigned char> pattern(m_cnt);
+        for (size_t i = 0; i < m_cnt; i++)
+          pattern[i] = (unsigned char)(m_memset_value >>
+                                       (8 * (i % m_memset_element_size)));
+        if (m_cnt)
+          gpu->memcpy_to_gpu(m_device_address_dst, pattern.data(), m_cnt);
+      }
       m_stream->record_next_done();
-      break;
+    } break;
     case stream_memcpy_to_symbol:
       if (g_debug_execution >= 3) printf("memcpy to symbol\n");
       gpu->gpgpu_ctx->func_sim->gpgpu_ptx_sim_memcpy_symbol(
@@ -213,15 +224,17 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
       m_event->update(gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle, wallclock);
       m_stream->record_next_done();
     } break;
-    case stream_host_function: {
+    case stream_host_func: {
       if (g_debug_execution >= 3) printf("host function\n");
-      if (m_host_fn_is_callback) {
-        typedef void (*callback_t)(void *, int, void *);
-        ((callback_t)m_host_fn)((void *)m_stream, 0 /* cudaSuccess */,
-                                m_host_fn_data);
+      // Runs on the simulation thread in stream order.  As with real CUDA,
+      // the callback must not call synchronizing CUDA APIs.
+      if (m_host_is_callback) {
+        typedef void (*callback_t)(struct CUstream_st *, int, void *);
+        ((callback_t)m_host_fn)(m_stream, 0 /*cudaSuccess*/,
+                                m_host_user_data);
       } else {
         typedef void (*host_fn_t)(void *);
-        ((host_fn_t)m_host_fn)(m_host_fn_data);
+        ((host_fn_t)m_host_fn)(m_host_user_data);
       }
       m_stream->record_next_done();
     } break;
@@ -270,6 +283,12 @@ void stream_operation::print(FILE *fp) const {
       break;
     case stream_memcpy_from_symbol:
       fprintf(fp, "memcpy from symbol");
+      break;
+    case stream_host_func:
+      fprintf(fp, "host function");
+      break;
+    case stream_wait_event:
+      fprintf(fp, "wait event");
       break;
     case stream_no_op:
       fprintf(fp, "no-op");
@@ -488,6 +507,13 @@ void stream_manager::print_impl(FILE *fp) {
 
 void stream_manager::push(stream_operation op) {
   struct CUstream_st *stream = op.get_stream();
+  // The legacy/per-thread default streams are sentinel values (1/2), not
+  // CUstream_st objects; graph replay and host-function operations can
+  // carry them raw.  Service them as stream zero, like NULL.
+  if ((size_t)(void *)stream <= 2) {
+    stream = NULL;
+    op.set_stream(NULL);
+  }
 
   // block if stream 0 (or concurrency disabled) and pending concurrent
   // operations exist
