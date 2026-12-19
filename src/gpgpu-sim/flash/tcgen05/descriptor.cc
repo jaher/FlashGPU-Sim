@@ -28,17 +28,16 @@ uint32_t decode_matrix_descriptor_field(uint64_t desc, unsigned shift) {
 
 // An 8-bit MN-major (transposed) B operand restricts N: 16..256 in
 // steps of 16 for cta_group::1, steps of 32 for cta_group::2 (PTX
-// transpose-B shape table).  Validated even though cta_group::2
-// execution itself is unsupported, so an illegal shape is reported
-// as such instead of as a generic cta_group rejection.
+// transpose-B shape table).
 void validate_transpose_b_n(unsigned cta_group, uint32_t n, bool transpose_b,
                             bool b_is_8bit) {
   if (!transpose_b || !b_is_8bit)
     return;
   const uint32_t step = cta_group == 2 ? 32 : 16;
-  assert(n >= 16 && n <= 256 && n % step == 0 &&
-         "TCGen05 8-bit transpose B requires N=16..256, step 16 for "
-         "cta_group::1 and step 32 for cta_group::2");
+  if (n < 16 || n > 256 || n % step != 0)
+    fail("tcgen05.mma transpose B with an 8-bit B operand requires "
+         "N=16..256 in steps of 16 (cta_group::1) or 32 "
+         "(cta_group::2)");
 }
 
 uint32_t swizzle_bytes_for_mode(uint8_t swizzle_mode) {
@@ -104,27 +103,60 @@ tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc) {
 
 std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
                                     bool sparse, uint32_t m, uint32_t n) {
-  (void)kind; // f16 and tf32 share the Table 38 shape sets.
-  (void)sparse;
+  // PTX Table 38 shape sets.  Non-block kinds: cta_group::1 M=64/128
+  // with N in steps of 8, cta_group::2 M=128/256 with N in steps of
+  // 16 (i8 has its own small-N set, below).  Block-scaled kinds:
+  // cta_group::1 M=128 only, cta_group::2 M=128/256 dense but
+  // M=256 only sparse, N steps 8 (::1) / 16 (::2).
   if (cta_group != 1 && cta_group != 2)
     return "tcgen05.mma cta_group must be ::1 or ::2";
   if (n < 8 || n > 256)
     return "tcgen05.mma N must be in [8, 256]";
-  if (cta_group == 1) {
-    if (m == 64) {
+  const bool block_scaled = kind == TCGEN05_MMA_KIND_MXF8F6F4 ||
+                            kind == TCGEN05_MMA_KIND_MXF4 ||
+                            kind == TCGEN05_MMA_KIND_MXF4NVF4;
+  if (block_scaled) {
+    if (cta_group == 1) {
+      if (m != 128)
+        return "tcgen05.mma block-scaled cta_group::1 requires M=128";
       if (n % 8 != 0)
-        return "tcgen05.mma cta_group::1 M=64 requires N in steps of 8";
-    } else if (m == 128) {
-      if (n % 16 != 0)
-        return "tcgen05.mma cta_group::1 M=128 requires N in steps of 16";
+        return "tcgen05.mma block-scaled cta_group::1 requires N in "
+               "steps of 8";
     } else {
-      return "tcgen05.mma cta_group::1 (non-.ws) requires M=64 or M=128";
+      if (sparse && m != 256)
+        return "tcgen05.mma.sp block-scaled cta_group::2 requires "
+               "M=256";
+      if (!sparse && m != 128 && m != 256)
+        return "tcgen05.mma block-scaled cta_group::2 requires "
+               "M=128 or M=256";
+      if (n % 16 != 0)
+        return "tcgen05.mma block-scaled cta_group::2 requires N in "
+               "steps of 16";
+    }
+    return "";
+  }
+  if (cta_group == 1) {
+    if (m != 64 && m != 128)
+      return "tcgen05.mma cta_group::1 (non-.ws) requires M=64 or "
+             "M=128";
+    if (kind == TCGEN05_MMA_KIND_I8) {
+      // PTX i8 cta_group::1 N set: {8,16,24,32,48,...,256}.
+      if (!(n == 8 || n == 16 || n == 24 || (n >= 32 && n % 16 == 0)))
+        return "tcgen05.mma kind::i8 cta_group::1 requires N in "
+               "{8,16,24,32,48,...,256}";
+    } else if (n % 8 != 0) {
+      return "tcgen05.mma cta_group::1 requires N in steps of 8";
     }
   } else {
     if (m != 128 && m != 256)
       return "tcgen05.mma cta_group::2 requires M=128 or M=256";
-    if (n % 32 != 0)
-      return "tcgen05.mma cta_group::2 requires N in steps of 32";
+    if (kind == TCGEN05_MMA_KIND_I8) {
+      if (n % 32 != 0)
+        return "tcgen05.mma kind::i8 cta_group::2 requires N in "
+               "steps of 32";
+    } else if (n % 16 != 0) {
+      return "tcgen05.mma cta_group::2 requires N in steps of 16";
+    }
   }
   return "";
 }
@@ -298,12 +330,14 @@ uint32_t tcgen05_narrow_format_bits(uint8_t format) {
 
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind) {
-  assert(kind == TCGEN05_MMA_KIND_F8F6F4 || kind == TCGEN05_MMA_KIND_I8);
+                                     tcgen05_mma_kind_t kind, bool sparse) {
+  if (kind != TCGEN05_MMA_KIND_F8F6F4 && kind != TCGEN05_MMA_KIND_I8)
+    fail("tcgen05_decode_narrow_mma_descriptor: kind must be f8f6f4 "
+         "or i8");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
-  decoded.sparsity_selector = idesc & 0x3;
+  decoded.sparsity_selector = static_cast<uint8_t>(idesc & 0x3);
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
   decoded.saturate = ((idesc >> 3) & 0x1) != 0;
   decoded.d_type = static_cast<uint8_t>((idesc >> 4) & 0x3);
@@ -315,70 +349,81 @@ tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
   decoded.transpose_b = ((idesc >> 16) & 0x1) != 0;
   decoded.n = ((idesc >> 17) & 0x3f) << 3;
   decoded.m = ((idesc >> 24) & 0x1f) << 4;
-  decoded.k = 32;
+  // Sparse A is packed Mx(K/2) with 2:4 granularity; logical K
+  // doubles from 32 to 64.
+  decoded.k = decoded.sparse ? 64 : 32;
 
-  assert(!decoded.sparse && "Sparse TCGen05 narrow MMA is not supported");
-  assert(decoded.sparsity_selector == 0 &&
-         "TCGen05 narrow MMA sparsity selector must be zero when dense");
-  assert(((idesc >> 6) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 6 must be zero");
-  assert(((idesc >> 23) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 23 must be zero");
-  assert(((idesc >> 29) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 29 must be zero");
-  assert(((idesc >> 30) & 0x3) == 0 &&
-         "TCGen05 narrow MMA max-shift bits require .ws, unsupported");
-  assert((decoded.m == 64 || decoded.m == 128) &&
-         "TCGen05 narrow dense cta_group::1 supports M=64 or M=128");
-  assert(decoded.n >= 8 && decoded.n <= 256 && decoded.n % 8 == 0 &&
-         "TCGen05 narrow dense cta_group::1 supports N in steps of 8");
+  if (decoded.sparse != sparse)
+    fail("tcgen05.mma instruction descriptor sparsity bit does not "
+         "match the .sp qualifier");
+  // The sparsity selector exists only for f16/tf32; for f8f6f4/i8 it
+  // must be zero (all metadata columns are selected).
+  if (decoded.sparsity_selector != 0)
+    fail("tcgen05.mma kind::f8f6f4/i8 sparsity selector must be zero");
+  if (((idesc >> 6) & 0x1) != 0)
+    fail("tcgen05.mma instruction descriptor reserved bit 6 must be "
+         "zero");
+  if (((idesc >> 23) & 0x1) != 0)
+    fail("tcgen05.mma instruction descriptor reserved bit 23 must be "
+         "zero");
+  if (((idesc >> 29) & 0x1) != 0)
+    fail("tcgen05.mma instruction descriptor reserved bit 29 must be "
+         "zero");
+  if (((idesc >> 30) & 0x3) != 0)
+    fail("tcgen05.mma maximum-shift field is only valid for .ws");
+  const std::string shape_error =
+      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
+                              decoded.n);
+  if (!shape_error.empty()) {
+    std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
+                 shape_error.c_str(), decoded.m, decoded.n);
+    std::abort();
+  }
   if (kind == TCGEN05_MMA_KIND_F8F6F4) {
-    assert(!decoded.saturate &&
-           "TCGen05 f8f6f4 MMA saturate bit must be zero");
-    assert(decoded.d_type == 1 &&
-           "Only TCGen05 f8f6f4 MMA with f32 D is supported");
-    assert(tcgen05_narrow_format_supported(decoded.a_type) &&
-           "Unsupported TCGen05 f8f6f4 A format field");
-    assert(tcgen05_narrow_format_supported(decoded.b_type) &&
-           "Unsupported TCGen05 f8f6f4 B format field");
+    if (decoded.saturate)
+      fail("tcgen05.mma kind::f8f6f4 saturate bit must be zero");
+    if (decoded.d_type > 1)
+      fail("tcgen05.mma kind::f8f6f4 D type must be f16 (0) or "
+           "f32 (1)");
+    if (!tcgen05_narrow_format_supported(decoded.a_type) ||
+        !tcgen05_narrow_format_supported(decoded.b_type))
+      fail("tcgen05.mma kind::f8f6f4 A/B format field is not a PTX "
+           "E4M3/E5M2/E3M2/E2M3/E2M1 encoding");
     // MN-major (transposed) operands exist only for 8-bit formats;
     // sub-byte E3M2/E2M3/E2M1 operands are K-major only.
-    assert((!decoded.transpose_a ||
-            tcgen05_narrow_format_bits(decoded.a_type) == 8) &&
-           "TCGen05 f8f6f4 transpose A requires an 8-bit format; "
-           "sub-byte operands are K-major only");
-    assert((!decoded.transpose_b ||
-            tcgen05_narrow_format_bits(decoded.b_type) == 8) &&
-           "TCGen05 f8f6f4 transpose B requires an 8-bit format; "
-           "sub-byte operands are K-major only");
+    if ((decoded.transpose_a &&
+         tcgen05_narrow_format_bits(decoded.a_type) != 8) ||
+        (decoded.transpose_b &&
+         tcgen05_narrow_format_bits(decoded.b_type) != 8))
+      fail("tcgen05.mma kind::f8f6f4 transpose requires an 8-bit "
+           "format; sub-byte operands are K-major only");
     validate_transpose_b_n(cta_group, decoded.n, decoded.transpose_b,
                            tcgen05_narrow_format_bits(decoded.b_type) == 8);
   } else {
-    // i8 N steps are 8 up to N=32 and 16 above that.
-    assert((decoded.n <= 32 || decoded.n % 16 == 0) &&
-           "TCGen05 i8 dense cta_group::1 N steps are 8 to 32, then 16");
     validate_transpose_b_n(cta_group, decoded.n, decoded.transpose_b, true);
-    assert(decoded.d_type == 2 &&
-           "Only TCGen05 i8 MMA with s32 D is supported");
-    assert((decoded.a_type == TCGEN05_I8_FORMAT_U8 ||
-            decoded.a_type == TCGEN05_I8_FORMAT_S8) &&
-           "Unsupported TCGen05 i8 A format field");
-    assert((decoded.b_type == TCGEN05_I8_FORMAT_U8 ||
-            decoded.b_type == TCGEN05_I8_FORMAT_S8) &&
-           "Unsupported TCGen05 i8 B format field");
-    assert(!decoded.negate_a && !decoded.negate_b &&
-           "TCGen05 i8 MMA does not support operand negation");
+    if (decoded.d_type != 2)
+      fail("tcgen05.mma kind::i8 D type must be s32 (2)");
+    if ((decoded.a_type != TCGEN05_I8_FORMAT_U8 &&
+         decoded.a_type != TCGEN05_I8_FORMAT_S8) ||
+        (decoded.b_type != TCGEN05_I8_FORMAT_U8 &&
+         decoded.b_type != TCGEN05_I8_FORMAT_S8))
+      fail("tcgen05.mma kind::i8 A/B format field must be u8 (0) or "
+           "s8 (1)");
+    if (decoded.negate_a || decoded.negate_b)
+      fail("tcgen05.mma kind::i8 does not support operand negation");
   }
-  assert(cta_group == 1 && "Only TCGen05 cta_group::1 is supported");
   return decoded;
 }
 
 tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
     uint32_t idesc, unsigned cta_group, tcgen05_mma_kind_t kind,
     tcgen05_scale_qualifier_t scale_qualifier,
-    unsigned compute_capability) {
-  assert(kind == TCGEN05_MMA_KIND_MXF8F6F4 || kind == TCGEN05_MMA_KIND_MXF4 ||
-         kind == TCGEN05_MMA_KIND_MXF4NVF4);
+    unsigned compute_capability, bool sparse) {
+  if (kind != TCGEN05_MMA_KIND_MXF8F6F4 &&
+      kind != TCGEN05_MMA_KIND_MXF4 &&
+      kind != TCGEN05_MMA_KIND_MXF4NVF4)
+    fail("tcgen05_decode_block_scaled_mma_descriptor: kind must be "
+         "mxf8f6f4, mxf4 or mxf4nvf4");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
@@ -396,47 +441,60 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
   decoded.a_scale_factor_id = static_cast<uint8_t>((idesc >> 29) & 0x3);
   decoded.d_type = 1; // block-scaled kinds accumulate into f32 D
 
-  assert(!decoded.sparse &&
-         "Sparse TCGen05 block-scaled MMA is not supported");
-  assert((idesc & 0x3) == 0 &&
-         "TCGen05 block-scaled MMA reserved bits 0-1 must be zero");
-  assert(((idesc >> 6) & 0x1) == 0 &&
-         "TCGen05 block-scaled MMA reserved bit 6 must be zero");
+  if (decoded.sparse != sparse)
+    fail("tcgen05.mma instruction descriptor sparsity bit does not "
+         "match the .sp qualifier");
+  // Block-scaled descriptors have no sparsity-selector field; bits
+  // 0-1 are reserved and the selector is assumed zero (all metadata
+  // columns selected).
+  if ((idesc & 0x3) != 0)
+    fail("tcgen05.mma block-scaled descriptor reserved bits 0-1 "
+         "must be zero");
+  if (((idesc >> 6) & 0x1) != 0)
+    fail("tcgen05.mma block-scaled descriptor reserved bit 6 must "
+         "be zero");
   // Bits 24-26 carry the UE5M3 scale type and the 128-lane
   // scale-factor layout on later architectures; neither is modeled.
-  assert(((idesc >> 24) & 0x7) == 0 &&
-         "TCGen05 block-scaled MMA bits 24-26 (UE5M3 scale type / "
-         "128-lane scale layout) are not supported");
-  assert(decoded.m == 128 &&
-         "TCGen05 block-scaled dense cta_group::1 supports M=128");
-  assert(decoded.n >= 8 && decoded.n <= 256 && decoded.n % 8 == 0 &&
-         "TCGen05 block-scaled dense cta_group::1 supports N in steps of 8");
+  if (((idesc >> 24) & 0x7) != 0)
+    fail("tcgen05.mma block-scaled descriptor bits 24-26 (UE5M3 "
+         "scale type / 128-lane scale layout) are not supported");
+  const std::string shape_error =
+      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
+                              decoded.n);
+  if (!shape_error.empty()) {
+    std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
+                 shape_error.c_str(), decoded.m, decoded.n);
+    std::abort();
+  }
 
   if (kind == TCGEN05_MMA_KIND_MXF8F6F4) {
-    decoded.k = 32;
-    assert(((idesc >> 31) & 0x1) == 0 &&
-           "TCGen05 mxf8f6f4 MMA reserved bit 31 must be zero");
-    assert(((idesc >> 3) & 0x1) == 0 &&
-           "TCGen05 mxf8f6f4 MMA reserved bit 3 must be zero");
-    assert(decoded.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 &&
-           "TCGen05 mxf8f6f4 scale type must be UE8M0");
-    assert((scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_1X ||
-            scale_qualifier == TCGEN05_SCALE_QUALIFIER_BLOCK32) &&
-           "TCGen05 mxf8f6f4 requires .scale_vec::1X (.block32)");
+    // 2:4 sparse: logical K doubles 32 -> 64; the scale-vector
+    // count does not change, so one scale covers all 64 sparse K.
+    decoded.k = decoded.sparse ? 64 : 32;
+    if (((idesc >> 31) & 0x1) != 0)
+      fail("tcgen05.mma kind::mxf8f6f4 descriptor reserved bit 31 "
+           "must be zero");
+    if (((idesc >> 3) & 0x1) != 0)
+      fail("tcgen05.mma kind::mxf8f6f4 descriptor reserved bit 3 "
+           "must be zero");
+    if (decoded.scale_format != TCGEN05_SCALE_FORMAT_UE8M0)
+      fail("tcgen05.mma kind::mxf8f6f4 scale type must be UE8M0");
+    if (scale_qualifier != TCGEN05_SCALE_QUALIFIER_VEC_1X &&
+        scale_qualifier != TCGEN05_SCALE_QUALIFIER_BLOCK32)
+      fail("tcgen05.mma kind::mxf8f6f4 requires .scale_vec::1X "
+           "(.block32)");
     decoded.scale_vec = 1;
-    assert(tcgen05_narrow_format_supported(decoded.a_type) &&
-           "Unsupported TCGen05 mxf8f6f4 A format field");
-    assert(tcgen05_narrow_format_supported(decoded.b_type) &&
-           "Unsupported TCGen05 mxf8f6f4 B format field");
+    if (!tcgen05_narrow_format_supported(decoded.a_type) ||
+        !tcgen05_narrow_format_supported(decoded.b_type))
+      fail("tcgen05.mma kind::mxf8f6f4 A/B format field is not a "
+           "PTX E4M3/E5M2/E3M2/E2M3/E2M1 encoding");
     // MN-major only for 8-bit formats; sub-byte is K-major only.
-    assert((!decoded.transpose_a ||
-            tcgen05_narrow_format_bits(decoded.a_type) == 8) &&
-           "TCGen05 mxf8f6f4 transpose A requires an 8-bit format; "
-           "sub-byte operands are K-major only");
-    assert((!decoded.transpose_b ||
-            tcgen05_narrow_format_bits(decoded.b_type) == 8) &&
-           "TCGen05 mxf8f6f4 transpose B requires an 8-bit format; "
-           "sub-byte operands are K-major only");
+    if ((decoded.transpose_a &&
+         tcgen05_narrow_format_bits(decoded.a_type) != 8) ||
+        (decoded.transpose_b &&
+         tcgen05_narrow_format_bits(decoded.b_type) != 8))
+      fail("tcgen05.mma kind::mxf8f6f4 transpose requires an 8-bit "
+           "format; sub-byte operands are K-major only");
     validate_transpose_b_n(cta_group, decoded.n, decoded.transpose_b,
                            tcgen05_narrow_format_bits(decoded.b_type) == 8);
   } else {
@@ -448,62 +506,77 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
     // explicitly instead of being executed as if B200 had it.
     const uint32_t k_field =
         ((idesc >> 31) & 0x1) | (((idesc >> 3) & 0x1) << 1);
-    assert(k_field != 3 &&
-           "TCGen05 mxf4 K field value 3 is reserved");
-    assert(k_field != 2 &&
-           "TCGen05 mxf4 K=128 form (sm_107f) is not supported");
-    decoded.k = k_field == 1 ? 96 : 64;
-    if (decoded.k == 96) {
-      assert((compute_capability == 103 || compute_capability == 107) &&
-             "TCGen05 mxf4 K=96 requires sm_103a/sm_107a; it is not "
-             "available on sm_100a (B200)");
+    if (decoded.sparse) {
+      // 4:8-in-pairs sparse: logical K doubles 64 -> 128.  The K=96
+      // encoding is dense-only; in sparse form it is rejected
+      // rather than silently truncated.
+      if (k_field != 0)
+        fail("tcgen05.mma kind::mxf4/mxf4nvf4 K=96 form (K field) "
+             "is dense-only and not valid with .sp");
+      decoded.k = 128;
+    } else {
+      if (k_field == 3)
+        fail("tcgen05.mma kind::mxf4 K field value 3 is reserved");
+      if (k_field == 2)
+        fail("tcgen05.mma kind::mxf4 K=128 form (sm_107f) is not "
+             "supported");
+      decoded.k = k_field == 1 ? 96 : 64;
+      if (decoded.k == 96 && compute_capability != 103 &&
+          compute_capability != 107)
+        fail("tcgen05.mma kind::mxf4 K=96 requires sm_103a/sm_107a; "
+             "it is not available on sm_100a (B200)");
     }
-    assert(decoded.a_type == TCGEN05_MXF4_FORMAT_E2M1 &&
-           "TCGen05 mxf4 A format field must be E2M1");
-    assert((decoded.b_type & 0x3) == TCGEN05_MXF4_FORMAT_E2M1 &&
-           "TCGen05 mxf4 B format field must be E2M1");
-    assert(((idesc >> 12) & 0x1) == 0 &&
-           "TCGen05 mxf4 reserved bit 12 must be zero");
-    assert(!decoded.transpose_a && !decoded.transpose_b &&
-           "TCGen05 mxf4 operands are K-major only; transpose is "
-           "illegal for .kind::mxf4/.kind::mxf4nvf4");
+    if (decoded.a_type != TCGEN05_MXF4_FORMAT_E2M1 ||
+        (decoded.b_type & 0x3) != TCGEN05_MXF4_FORMAT_E2M1)
+      fail("tcgen05.mma kind::mxf4/mxf4nvf4 A/B format field must "
+           "be E2M1");
+    if (((idesc >> 12) & 0x1) != 0)
+      fail("tcgen05.mma kind::mxf4/mxf4nvf4 descriptor reserved "
+           "bit 12 must be zero");
+    if (decoded.transpose_a || decoded.transpose_b)
+      fail("tcgen05.mma kind::mxf4/mxf4nvf4 operands are K-major "
+           "only (no transpose)");
 
     // Resolve the qualifier against K (PTX Table 68): .scale_vec
     // counts scale factors per row at any K, while .block32/.block16
-    // fix the K extent per scale factor, giving 3X/6X at K=96.
+    // fix the K extent per scale factor, giving 3X/6X at dense
+    // K=96.  Sparse K doubles but the scale-vector count does not,
+    // so .block32/.block16 resolve against the dense K extent
+    // (64 for mxf4 kinds) and each scale then covers twice as many
+    // logical K elements.
+    const uint32_t scale_k = decoded.sparse ? decoded.k / 2 : decoded.k;
     switch (scale_qualifier) {
     case TCGEN05_SCALE_QUALIFIER_VEC_2X:
       decoded.scale_vec = 2;
       break;
     case TCGEN05_SCALE_QUALIFIER_VEC_4X:
-      assert(kind == TCGEN05_MMA_KIND_MXF4NVF4 &&
-             "TCGen05 .kind::mxf4 does not support .scale_vec::4X");
+      if (kind != TCGEN05_MMA_KIND_MXF4NVF4)
+        fail("tcgen05.mma kind::mxf4 does not support "
+             ".scale_vec::4X");
       decoded.scale_vec = 4;
       break;
     case TCGEN05_SCALE_QUALIFIER_BLOCK32:
-      decoded.scale_vec = decoded.k / 32;
+      decoded.scale_vec = scale_k / 32;
       break;
     case TCGEN05_SCALE_QUALIFIER_BLOCK16:
-      assert(kind == TCGEN05_MMA_KIND_MXF4NVF4 &&
-             "TCGen05 .kind::mxf4 does not support .block16");
-      decoded.scale_vec = decoded.k / 16;
+      if (kind != TCGEN05_MMA_KIND_MXF4NVF4)
+        fail("tcgen05.mma kind::mxf4 does not support .block16");
+      decoded.scale_vec = scale_k / 16;
       break;
     default:
-      assert(false &&
-             "TCGen05 mxf4 kinds require .scale_vec::2X/.block32 "
-             "(or .scale_vec::4X/.block16 for mxf4nvf4)");
-      break;
+      fail("tcgen05.mma mxf4 kinds require .scale_vec::2X/.block32 "
+           "(or .scale_vec::4X/.block16 for mxf4nvf4)");
     }
     if (kind == TCGEN05_MMA_KIND_MXF4) {
-      assert(decoded.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 &&
-             "TCGen05 mxf4 scale type must be UE8M0");
+      if (decoded.scale_format != TCGEN05_SCALE_FORMAT_UE8M0)
+        fail("tcgen05.mma kind::mxf4 scale type must be UE8M0");
     } else if (decoded.scale_format == TCGEN05_SCALE_FORMAT_UE4M3) {
       // NVFP4 UE4M3 scales exist only in the 16-element-block forms
       // (.block16, or .scale_vec::4X); UE8M0 allows every form.
-      assert((scale_qualifier == TCGEN05_SCALE_QUALIFIER_BLOCK16 ||
-              scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_4X) &&
-             "TCGen05 mxf4nvf4 UE4M3 scales require .block16 or "
-             ".scale_vec::4X");
+      if (scale_qualifier != TCGEN05_SCALE_QUALIFIER_BLOCK16 &&
+          scale_qualifier != TCGEN05_SCALE_QUALIFIER_VEC_4X)
+        fail("tcgen05.mma kind::mxf4nvf4 UE4M3 scales require "
+             ".block16 or .scale_vec::4X");
     }
   }
 
@@ -511,20 +584,26 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
   // layout figures): 1X and 3X take any ID 0-3 (3X spills past the
   // first TMEM word), 2X and 6X take 0 or 2, 4X takes 0.
   const uint32_t scale_vec = decoded.scale_vec;
-  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 3 ||
-         scale_vec == 4 || scale_vec == 6);
-  if (scale_vec == 2 || scale_vec == 6) {
-    assert((decoded.a_scale_factor_id % 2) == 0 &&
-           (decoded.b_scale_factor_id % 2) == 0 &&
-           "TCGen05 scale-factor IDs must be 0 or 2 for this "
-           "scale_vec form");
-  }
-  if (scale_vec == 4) {
-    assert(decoded.a_scale_factor_id == 0 &&
-           decoded.b_scale_factor_id == 0 &&
-           "TCGen05 .scale_vec::4X scale-factor IDs must be zero");
-  }
-  assert(cta_group == 1 && "Only TCGen05 cta_group::1 is supported");
+  if (scale_vec != 1 && scale_vec != 2 && scale_vec != 3 &&
+      scale_vec != 4 && scale_vec != 6)
+    fail("tcgen05.mma block-scaled scale_vec must be 1, 2, 3, 4 or 6");
+  if ((scale_vec == 2 || scale_vec == 6) &&
+      ((decoded.a_scale_factor_id % 2) != 0 ||
+       (decoded.b_scale_factor_id % 2) != 0))
+    fail("tcgen05.mma scale-factor IDs must be 0 or 2 for this "
+         "scale_vec form");
+  if (scale_vec == 4 &&
+      (decoded.a_scale_factor_id != 0 ||
+       decoded.b_scale_factor_id != 0))
+    fail("tcgen05.mma .scale_vec::4X scale-factor IDs must be zero");
+  if (decoded.a_scale_factor_id + scale_vec > 4 &&
+      scale_vec != 3 && scale_vec != 6)
+    fail("tcgen05.mma block-scaled scale-factor ID is out of range "
+         "for scale_vec");
+  if (decoded.b_scale_factor_id + scale_vec > 4 &&
+      scale_vec != 3 && scale_vec != 6)
+    fail("tcgen05.mma block-scaled scale-factor ID is out of range "
+         "for scale_vec");
   return decoded;
 }
 
@@ -673,10 +752,14 @@ const char *tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
   const bool block_scaled = kind == TCGEN05_MMA_KIND_MXF8F6F4 ||
                             kind == TCGEN05_MMA_KIND_MXF4 ||
                             kind == TCGEN05_MMA_KIND_MXF4NVF4;
-  if (block_scaled && sparse)
-    return "block-scaled kinds have no sparse form";
-  if (k != (sparse ? 2 * dense_k : dense_k))
-    return "K does not match the .kind (sparse doubles the dense K)";
+  const bool mxf4_kind = kind == TCGEN05_MMA_KIND_MXF4 ||
+                         kind == TCGEN05_MMA_KIND_MXF4NVF4;
+  if (k != (sparse ? 2 * dense_k : dense_k) &&
+      !(mxf4_kind && !sparse && k == 96))
+    return "K does not match the .kind (sparse doubles the dense K; "
+           "dense mxf4 K=96 is the sm_103a/sm_107a form)";
+  if (block_scaled && sparse && cta_group == 2 && m != 256)
+    return "sparse block-scaled cta_group::2 requires M=256";
   // Block-scaled kinds start at M=128 even for cta_group::1; the other
   // kinds allow M=64 there. cta_group::2 spans M=128 or M=256.
   if (cta_group == 1) {
@@ -805,10 +888,16 @@ tcgen05_sparse_meta_cell(tcgen05_layout_t layout, uint32_t lane_alignment,
   const uint32_t subpartition = m_local / rows_per_subpartition;
   const uint32_t r = m_local % rows_per_subpartition;
   tcgen05_sparse_meta_cell_t cell;
+  // One TMEM column holds eight 4-bit indices per row (chunks 0-7).
+  // f16/tf32 (8 chunks/row) select that column with the sparsity
+  // selector.  Narrow/block-scaled kinds have 16 chunks/row, no
+  // selector (assumed 0, all columns selected), so chunks 8-15 use
+  // the next TMEM column with the same lane/bit pattern.
+  const uint32_t chunk_in_column = chunk % 8;
   cell.lane = subpartition * 32 + lane_alignment + (r % 8) +
-              (chunk >= 4 ? 8 : 0) + (r >= 16 ? 16 : 0);
-  cell.column = selector;
-  cell.bit_offset = ((r / 8) % 2) * 16 + (chunk % 4) * 4;
+              (chunk_in_column >= 4 ? 8 : 0) + (r >= 16 ? 16 : 0);
+  cell.column = selector + chunk / 8;
+  cell.bit_offset = ((r / 8) % 2) * 16 + (chunk_in_column % 4) * 4;
   return cell;
 }
 
@@ -829,10 +918,13 @@ uint32_t tcgen05_sparse_index_positions(tcgen05_mma_kind_t kind, uint32_t index,
     fail("tcgen05.mma.sp kind::tf32 sparsity metadata index is not one of "
          "the PTX meaningful values (0b0100, 0b1110)");
   }
-  // f16 2:4 granularity. The PTX meaningful indices are
-  // 0100 1000 1100 1001 1101 0110 1110, encoding the two stored
-  // elements' positions in the 4-wide chunk as (index & 3) and
-  // (index >> 2) & 3, in packed order.
+  // 2:4 granularity (f16, f8f6f4, mxf8f6f4, i8) and, for
+  // mxf4/mxf4nvf4, 4:8 granularity in 2-element pairs: the same
+  // seven PTX meaningful indices 0100 1000 1100 1001 1101 0110 1110
+  // encode the two stored positions (2:4) or the two stored pair
+  // positions (mxf4) as (index & 3) and (index >> 2) & 3, in packed
+  // order.  For mxf4 each pair position p expands to K positions
+  // 2p and 2p+1 of the 8-wide chunk.
   switch (index) {
   case 0x4:
   case 0x8:
@@ -840,13 +932,24 @@ uint32_t tcgen05_sparse_index_positions(tcgen05_mma_kind_t kind, uint32_t index,
   case 0x9:
   case 0xd:
   case 0x6:
-  case 0xe:
-    positions[0] = index & 0x3;
-    positions[1] = (index >> 2) & 0x3;
+  case 0xe: {
+    const uint32_t first = index & 0x3;
+    const uint32_t second = (index >> 2) & 0x3;
+    if (kind == TCGEN05_MMA_KIND_MXF4 ||
+        kind == TCGEN05_MMA_KIND_MXF4NVF4) {
+      positions[0] = 2 * first;
+      positions[1] = 2 * first + 1;
+      positions[2] = 2 * second;
+      positions[3] = 2 * second + 1;
+      return 4;
+    }
+    positions[0] = first;
+    positions[1] = second;
     return 2;
+  }
   default:
-    fail("tcgen05.mma.sp kind::f16 sparsity metadata index is not one of "
-         "the PTX meaningful values");
+    fail("tcgen05.mma.sp sparsity metadata index is not one of the "
+         "PTX meaningful values");
   }
 }
 

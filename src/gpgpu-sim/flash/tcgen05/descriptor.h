@@ -126,10 +126,11 @@ uint32_t tcgen05_mma_dense_k(tcgen05_mma_kind_t kind);
 // sparse tcgen05.mma shape (the .ws forms are not parsed); otherwise a
 // static string naming the violated constraint. Legality is not the same
 // as simulator support. This all-kinds overload (with K) is the handler's
-// pre-dispatch check; the f16/tf32 decoder additionally applies the
-// 5-argument Table 38 overload below, whose N granularity for
-// M=128 cta_group::1 (steps of 16) and cta_group::2 (steps of 32) is
-// stricter, so those shapes must pass both.
+// pre-dispatch check for the non-block kinds; the descriptor decoders
+// additionally apply the 5-argument Table 38 overload below.  Sparse
+// block-scaled cta_group::2 is M=256 only; dense mxf4 K=96 is the
+// sm_103a/sm_107a form (the block decoder gates it on compute
+// capability).
 const char *tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
                                     bool sparse, uint32_t m, uint32_t n,
                                     uint32_t k);
@@ -153,16 +154,21 @@ tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
 uint32_t tcgen05_shared_matrix_address(const tcgen05_shared_descriptor_t &desc,
                                        uint32_t mn, uint32_t k, bool mn_major,
                                        uint32_t element_bytes);
-// Decode a dense .kind::f8f6f4 or .kind::i8 instruction descriptor
-// (PTX ISA Table 43 layout, shared with .kind::f16/.kind::tf32).
-// cta_group::1 only, matching the rest of the tcgen05 model.
+// Decode a .kind::f8f6f4 or .kind::i8 instruction descriptor
+// (PTX ISA Table 42 layout, shared with .kind::f16/.kind::tf32),
+// dense or sparse (.sp, 2:4, logical K=64), cta_group::1 or ::2.
+// The sparsity selector must be zero for these kinds.
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind);
+                                     tcgen05_mma_kind_t kind,
+                                     bool sparse = false);
 
-// Decode a dense block-scaled instruction descriptor
-// (.kind::mxf8f6f4, .kind::mxf4 or .kind::mxf4nvf4; PTX ISA
-// instruction-descriptor tables for those kinds).  The qualifier is
+// Decode a block-scaled instruction descriptor (.kind::mxf8f6f4,
+// .kind::mxf4 or .kind::mxf4nvf4; PTX ISA Tables 43/44), dense or
+// sparse (.sp: mxf8f6f4 2:4 K=64, mxf4/mxf4nvf4 4:8-in-pairs
+// K=128), cta_group::1 or ::2 (sparse ::2 is M=256 only).  The
+// scale-vector count does not double when sparse K doubles: the
+// qualifier is resolved against the dense K extent.  The qualifier is
 // the .scale_vectorsize as written; the decoder validates it
 // against the kind, scale type and the K field (dense K=64 or K=96
 // for the mxf4 kinds, K=96 being the sm_103a/sm_107a form encoded
@@ -175,7 +181,7 @@ tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
 tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
     uint32_t idesc, unsigned cta_group, tcgen05_mma_kind_t kind,
     tcgen05_scale_qualifier_t scale_qualifier,
-    unsigned compute_capability = 100);
+    unsigned compute_capability = 100, bool sparse = false);
 
 // Element width in bits for an f8f6f4/mxf8f6f4 format field.
 uint32_t tcgen05_narrow_format_bits(uint8_t format);
@@ -213,9 +219,9 @@ tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group);
 
 // Returns "" when (kind, cta_group, sparse, m, n) is a PTX-legal
-// non-.ws .kind::f16/.kind::tf32 shape (PTX ISA Table 38), else a
-// description of the violated constraint. Pure; used by the f16/tf32
-// decoder and by unit tests. See the 6-argument overload above.
+// non-.ws shape for any kind (PTX ISA Table 38), else a description
+// of the violated constraint. Pure; used by the descriptor decoders
+// and by unit tests. See the 6-argument overload above.
 std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
                                     bool sparse, uint32_t m, uint32_t n);
 
@@ -226,7 +232,7 @@ std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
 // Layout C: M=128 cta_group::2 sparse   (half datapath lanes)
 // Layout D: M=128 cta_group::1 (dense or sparse)
 // Layout F: M=64  cta_group::1 (dense or sparse, half datapath lanes)
-// (.ws layouts E/G are not executed here.)
+// (.ws layouts E/G are handled by the .ws/collector path.)
 enum tcgen05_layout_t {
   TCGEN05_LAYOUT_A = 0,
   TCGEN05_LAYOUT_B,
@@ -262,10 +268,12 @@ uint32_t tcgen05_a_tmem_lane(tcgen05_layout_t layout, uint32_t lane_alignment,
 // Location of one 4-bit sparsity-metadata index: the TMEM cell
 // (relative to the sp-meta address, column already includes the
 // sparsity selector) and the bit offset of the index within that word.
-// chunk is in [0,8): f16 2:4 chunks of 4 K elements, tf32 1:2 chunks
-// of 2 K elements. Derived from the PTX sparsity-metadata layout
-// figures for M=64 and M=128/256 (both kinds share the cell mapping;
-// only the label granularity differs).
+// chunk is in [0,8) for f16/tf32 (2:4 chunks of 4 / 1:2 chunks of 2
+// K elements, column selected by the sparsity selector) and in
+// [0,16) for narrow/block-scaled kinds (16 chunks/row, selector
+// assumed 0; chunks 8-15 use the next TMEM column with the same
+// lane/bit pattern, all metadata columns selected). Derived from
+// the PTX sparsity-metadata layout figures for M=64 and M=128/256.
 struct tcgen05_sparse_meta_cell_t {
   uint32_t lane;
   uint32_t column;
@@ -275,11 +283,12 @@ tcgen05_sparse_meta_cell_t
 tcgen05_sparse_meta_cell(tcgen05_layout_t layout, uint32_t lane_alignment,
                          uint8_t selector, uint32_t m_local, uint32_t chunk);
 
-// Decode one sparsity-metadata index into the K positions of the packed
-// A elements of its chunk. f16 (2:4): writes two positions, returns 2.
-// tf32 (1:2): writes one position, returns 1. Values outside the PTX
-// meaningful set abort (PTX leaves them undefined; the simulator fails
-// closed instead of inventing a mapping).
+// Decode one sparsity-metadata index into the K positions of the
+// packed A elements of its chunk, in packed order.  tf32 (1:2):
+// one position.  f16/f8f6f4/mxf8f6f4/i8 (2:4): two positions.
+// mxf4/mxf4nvf4 (4:8 in 2-element pairs): four positions.  Values
+// outside the PTX meaningful set abort (PTX leaves them undefined;
+// the simulator fails closed instead of inventing a mapping).
 uint32_t tcgen05_sparse_index_positions(tcgen05_mma_kind_t kind, uint32_t index,
                                         uint32_t *positions);
 

@@ -536,7 +536,7 @@ TEST(Tcgen05MnMajorTest, TransposeLegality) {
                    1, TCGEN05_MMA_KIND_F8F6F4),
                "transpose B");
   EXPECT_DEATH(tcgen05_decode_narrow_mma_descriptor(
-                   narrow_idesc(64, 16, TCGEN05_I8_FORMAT_S8,
+                   narrow_idesc(128, 16, TCGEN05_I8_FORMAT_S8,
                                 TCGEN05_I8_FORMAT_S8, 2, false, true),
                    2, TCGEN05_MMA_KIND_I8),
                "transpose B");
