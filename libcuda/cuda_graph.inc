@@ -2777,6 +2777,19 @@ __host__ cudaError_t CUDARTAPI cudaDeviceSetGraphMemAttribute(
 // 3D / 2D async copies and memsets, capturable as single graph nodes.
 __host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
     const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
+  if (p && (p->srcArray || p->dstArray)) {
+    // Array operands execute through the array-capable synchronous copy;
+    // capturing them as graph nodes is not supported.
+    CaptureSession *array_session = nullptr;
+    cudaError_t gate_error =
+        capture_gate(stream, "cudaMemcpy3DAsync", &array_session);
+    if (gate_error != cudaSuccess) return g_last_cudaError = gate_error;
+    if (array_session)
+      return g_last_cudaError = fail(
+          kNotSupported,
+          "memcpy graph nodes involving CUDA arrays are not supported");
+    return cudaMemcpy3D(p);
+  }
   cudaError_t error = check_memcpy_params(p);
   if (error != cudaSuccess) return g_last_cudaError = error;
   CaptureSession *session = nullptr;

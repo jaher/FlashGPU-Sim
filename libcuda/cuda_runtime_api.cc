@@ -407,6 +407,9 @@ typedef std::map<unsigned, CUevent_st *> event_tracker_t;
 int CUevent_st::m_next_event_uid;
 event_tracker_t g_timer_events;
 
+__host__ cudaError_t CUDARTAPI cudaMemcpy3D(
+    const struct cudaMemcpy3DParms *p);
+
 #include "cuda_graph.inc"
 
 extern int cuobjdump_lex_init(yyscan_t *scanner);
@@ -2093,7 +2096,16 @@ char *ts_array_ptr(const struct cudaArray *array, size_t w_offset_bytes,
 __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
     const struct cudaMemcpy3DParms *p) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
+  cudaError_t capture_error = capture_unsafe_gate("cudaMemcpy3D");
+  if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
   if (!p) return g_last_cudaError = cudaErrorInvalidValue;
+  if (!p->srcArray && !p->dstArray) {
+    // Pitched-pointer copies keep the stream-ordered async path.
+    cudaError_t err = cudaMemcpy3DAsync(p, 0);
+    if (err != cudaSuccess) return err;
+    GPGPU_Context()->synchronize();
+    return g_last_cudaError = cudaSuccess;
+  }
   // Resolve source/destination base pointers and pitches; array
   // operands use the array pitch, pitched pointers their own.
   const char *src_base;
@@ -2139,12 +2151,6 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
     if (err != cudaSuccess) return g_last_cudaError = err;
   }
   return g_last_cudaError = cudaSuccess;
-}
-
-__host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
-    const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
-  (void)stream;
-  return cudaMemcpy3D(p);
 }
 
 // Legacy surface references.  The surfaceReference type was removed
@@ -7171,7 +7177,7 @@ kernel_info_t *cuda_runtime_api::gpgpu_cuda_ptx_sim_init_grid(
 //***extra api for pytorch***
 
 
-}  // extern "C" (driver helpers are C++)
+// Driver helpers below are C++.
 // ---- Driver-API state for contexts, VM, multicast, external memory and
 // green contexts.  The simulator has one device; everything below models
 // the documented driver semantics on top of it (see vm_memory.h for the
@@ -7611,11 +7617,13 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
 
   desc.fields.globalAddress = reinterpret_cast<uint64_t>(globalAddress);
   desc.fields.tensorRank = tensorRank - 1;  // API: 1-based -> internal: 0-based
-  if (!map_driver_dtype(tensorDataType, desc.fields.tensorDataType)) {
+  uint32_t internal_dtype = 0;
+  if (!map_driver_dtype(tensorDataType, internal_dtype)) {
     printf("WARNING: cuTensorMapEncodeTiled: unsupported tensorDataType %d\n",
            (int)tensorDataType);
     return CUDA_ERROR_INVALID_VALUE;
   }
+  desc.fields.tensorDataType = internal_dtype;
 
   for (cuuint32_t i = 0; i < tensorRank; i++) {
     desc.fields.globalDim[i] = static_cast<uint32_t>(globalDim[i]);
@@ -7711,11 +7719,13 @@ CUresult encode_im2col_descriptor(
   desc.fields.globalAddress = reinterpret_cast<uint64_t>(globalAddress);
   desc.fields.tensorRank = tensorRank - 1;
 
-  if (!map_driver_dtype(tensorDataType, desc.fields.tensorDataType)) {
+  uint32_t internal_dtype = 0;
+  if (!map_driver_dtype(tensorDataType, internal_dtype)) {
     printf("WARNING: %s: unsupported tensorDataType %d\n", api,
            (int)tensorDataType);
     return CUDA_ERROR_INVALID_VALUE;
   }
+  desc.fields.tensorDataType = internal_dtype;
 
   for (cuuint32_t i = 0; i < tensorRank; i++) {
     desc.fields.globalDim[i] = static_cast<uint32_t>(globalDim[i]);
@@ -10938,16 +10948,6 @@ __host__ cudaError_t CUDARTAPI cudaDeviceSetSharedMemConfig(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemcpy3D(const struct cudaMemcpy3DParms *p) {
-  cudaError_t capture_error = capture_unsafe_gate("cudaMemcpy3D");
-  if (capture_error != cudaSuccess) return g_last_cudaError = capture_error;
-  cudaError_t err = cudaMemcpy3DAsync(p, 0);
-  if (err != cudaSuccess) return err;
-  gpgpu_context *ctx = GPGPU_Context();
-  ctx->synchronize();
-  return g_last_cudaError = cudaSuccess;
-}
-
 __host__ cudaError_t CUDARTAPI cudaMalloc3D(struct cudaPitchedPtr *pitchedDevPtr,
                                             struct cudaExtent extent) {
   if (!pitchedDevPtr) return g_last_cudaError = cudaErrorInvalidValue;
@@ -10983,7 +10983,7 @@ __host__ cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitchedDevPtr,
 }
 
 #ifdef __linux__
-#include <sys/memfd.h>
+#include <sys/mman.h>
 #endif
 
 // ---- Virtual memory management, multicast, external memory/semaphore,
@@ -11515,7 +11515,8 @@ CUresult CUDAAPI cuSignalExternalSemaphoresAsync(
     if (!sem || sem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
     if (paramsArray[i].flags != 0) return CUDA_ERROR_INVALID_VALUE;
     std::lock_guard<std::mutex> lock(sem->mutex);
-    sem->value = std::max(sem->value, paramsArray[i].params.fence.value);
+    sem->value = std::max(sem->value,
+                            (uint64_t)paramsArray[i].params.fence.value);
     sem->cv.notify_all();
   }
   return CUDA_SUCCESS;

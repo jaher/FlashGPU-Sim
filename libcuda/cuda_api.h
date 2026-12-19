@@ -1525,98 +1525,6 @@ typedef struct CUdevResource_st {
 } CUdevResource_v1;
 typedef CUdevResource_v1 CUdevResource;
 
-/* Virtual memory management */
-CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
-                                     size_t alignment, CUdeviceptr addr,
-                                     unsigned long long flags);
-CUresult CUDAAPI cuMemAddressFree(CUdeviceptr ptr, size_t size);
-CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
-                             const CUmemAllocationProp *prop,
-                             unsigned long long flags);
-CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle);
-CUresult CUDAAPI cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
-                          CUmemGenericAllocationHandle handle,
-                          unsigned long long flags);
-CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size);
-CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size,
-                                const CUmemAccessDesc *desc, size_t count);
-CUresult CUDAAPI cuMemGetAccess(unsigned long long *flags,
-                                const CUmemLocation *location,
-                                CUdeviceptr ptr);
-CUresult CUDAAPI cuMemExportToShareableHandle(
-    void *shareableHandle, CUmemGenericAllocationHandle handle,
-    CUmemAllocationHandleType handleType, unsigned long long flags);
-CUresult CUDAAPI cuMemImportFromShareableHandle(
-    CUmemGenericAllocationHandle *handle, void *osHandle,
-    CUmemAllocationHandleType shHandleType);
-CUresult CUDAAPI cuMemGetAllocationGranularity(
-    size_t *granularity, const CUmemAllocationProp *prop,
-    CUmemAllocationGranularity_flags option);
-CUresult CUDAAPI cuMemGetAllocationPropertiesFromHandle(
-    CUmemAllocationProp *prop, CUmemGenericAllocationHandle handle);
-CUresult CUDAAPI cuMemRetainAllocationHandle(
-    CUmemGenericAllocationHandle *handle, void *addr);
-CUresult CUDAAPI cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
-                                               size_t size,
-                                               CUmemRangeHandleType handleType,
-                                               unsigned long long flags);
-
-/* Multicast objects */
-CUresult CUDAAPI cuMulticastCreate(CUmemGenericAllocationHandle *mcHandle,
-                                   const CUmulticastObjectProp *prop);
-CUresult CUDAAPI cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle,
-                                      CUdevice dev);
-CUresult CUDAAPI cuMulticastBindMem(CUmemGenericAllocationHandle mcHandle,
-                                    size_t mcOffset,
-                                    CUmemGenericAllocationHandle memHandle,
-                                    size_t memOffset, size_t size,
-                                    unsigned long long flags);
-CUresult CUDAAPI cuMulticastBindMem_v2(CUmemGenericAllocationHandle mcHandle,
-                                       CUdevice dev, size_t mcOffset,
-                                       CUmemGenericAllocationHandle memHandle,
-                                       size_t memOffset, size_t size,
-                                       unsigned long long flags);
-CUresult CUDAAPI cuMulticastBindAddr(CUmemGenericAllocationHandle mcHandle,
-                                     size_t mcOffset, CUdeviceptr memptr,
-                                     size_t size, unsigned long long flags);
-CUresult CUDAAPI cuMulticastBindAddr_v2(CUmemGenericAllocationHandle mcHandle,
-                                        CUdevice dev, size_t mcOffset,
-                                        CUdeviceptr memptr, size_t size,
-                                        unsigned long long flags);
-CUresult CUDAAPI cuMulticastUnbind(CUmemGenericAllocationHandle mcHandle,
-                                   CUdevice dev, size_t mcOffset, size_t size);
-CUresult CUDAAPI cuMulticastGetGranularity(
-    size_t *granularity, const CUmulticastObjectProp *prop,
-    CUmulticastGranularity_flags option);
-
-/* Green contexts */
-CUresult CUDAAPI cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
-                                  CUdevice dev, unsigned int flags);
-CUresult CUDAAPI cuGreenCtxDestroy(CUgreenCtx hCtx);
-CUresult CUDAAPI cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx);
-CUresult CUDAAPI cuDeviceGetDevResource(CUdevice device,
-                                        CUdevResource *resource,
-                                        CUdevResourceType type);
-CUresult CUDAAPI cuCtxGetDevResource(CUcontext hCtx, CUdevResource *resource,
-                                     CUdevResourceType type);
-CUresult CUDAAPI cuGreenCtxGetDevResource(CUgreenCtx hCtx,
-                                          CUdevResource *resource,
-                                          CUdevResourceType type);
-CUresult CUDAAPI cuDevSmResourceSplitByCount(CUdevResource *result,
-                                             unsigned int *nbGroups,
-                                             const CUdevResource *input,
-                                             CUdevResource *remaining,
-                                             unsigned int flags,
-                                             unsigned int minCount);
-CUresult CUDAAPI cuDevResourceGenerateDesc(CUdevResourceDesc *phDesc,
-                                           CUdevResource *resources,
-                                           unsigned int nbResources);
-CUresult CUDAAPI cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent);
-CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent);
-CUresult CUDAAPI cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx);
-CUresult CUDAAPI cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
-                                        unsigned int flags, int priority);
-
 #if __CUDA_API_VERSION >= 10010
 
 /**
@@ -2931,6 +2839,99 @@ typedef enum CUtensorMapFloatOOBfill_enum {
 #else
 #define CUDAAPI
 #endif
+
+/* Virtual memory management */
+CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
+                                     size_t alignment, CUdeviceptr addr,
+                                     unsigned long long flags);
+CUresult CUDAAPI cuMemAddressFree(CUdeviceptr ptr, size_t size);
+CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
+                             const CUmemAllocationProp *prop,
+                             unsigned long long flags);
+CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle);
+CUresult CUDAAPI cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
+                          CUmemGenericAllocationHandle handle,
+                          unsigned long long flags);
+CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size);
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size,
+                                const CUmemAccessDesc *desc, size_t count);
+CUresult CUDAAPI cuMemGetAccess(unsigned long long *flags,
+                                const CUmemLocation *location,
+                                CUdeviceptr ptr);
+CUresult CUDAAPI cuMemExportToShareableHandle(
+    void *shareableHandle, CUmemGenericAllocationHandle handle,
+    CUmemAllocationHandleType handleType, unsigned long long flags);
+CUresult CUDAAPI cuMemImportFromShareableHandle(
+    CUmemGenericAllocationHandle *handle, void *osHandle,
+    CUmemAllocationHandleType shHandleType);
+CUresult CUDAAPI cuMemGetAllocationGranularity(
+    size_t *granularity, const CUmemAllocationProp *prop,
+    CUmemAllocationGranularity_flags option);
+CUresult CUDAAPI cuMemGetAllocationPropertiesFromHandle(
+    CUmemAllocationProp *prop, CUmemGenericAllocationHandle handle);
+CUresult CUDAAPI cuMemRetainAllocationHandle(
+    CUmemGenericAllocationHandle *handle, void *addr);
+CUresult CUDAAPI cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
+                                               size_t size,
+                                               CUmemRangeHandleType handleType,
+                                               unsigned long long flags);
+
+/* Multicast objects */
+CUresult CUDAAPI cuMulticastCreate(CUmemGenericAllocationHandle *mcHandle,
+                                   const CUmulticastObjectProp *prop);
+CUresult CUDAAPI cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle,
+                                      CUdevice dev);
+CUresult CUDAAPI cuMulticastBindMem(CUmemGenericAllocationHandle mcHandle,
+                                    size_t mcOffset,
+                                    CUmemGenericAllocationHandle memHandle,
+                                    size_t memOffset, size_t size,
+                                    unsigned long long flags);
+CUresult CUDAAPI cuMulticastBindMem_v2(CUmemGenericAllocationHandle mcHandle,
+                                       CUdevice dev, size_t mcOffset,
+                                       CUmemGenericAllocationHandle memHandle,
+                                       size_t memOffset, size_t size,
+                                       unsigned long long flags);
+CUresult CUDAAPI cuMulticastBindAddr(CUmemGenericAllocationHandle mcHandle,
+                                     size_t mcOffset, CUdeviceptr memptr,
+                                     size_t size, unsigned long long flags);
+CUresult CUDAAPI cuMulticastBindAddr_v2(CUmemGenericAllocationHandle mcHandle,
+                                        CUdevice dev, size_t mcOffset,
+                                        CUdeviceptr memptr, size_t size,
+                                        unsigned long long flags);
+CUresult CUDAAPI cuMulticastUnbind(CUmemGenericAllocationHandle mcHandle,
+                                   CUdevice dev, size_t mcOffset, size_t size);
+CUresult CUDAAPI cuMulticastGetGranularity(
+    size_t *granularity, const CUmulticastObjectProp *prop,
+    CUmulticastGranularity_flags option);
+
+/* Green contexts */
+CUresult CUDAAPI cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
+                                  CUdevice dev, unsigned int flags);
+CUresult CUDAAPI cuGreenCtxDestroy(CUgreenCtx hCtx);
+CUresult CUDAAPI cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx);
+CUresult CUDAAPI cuDeviceGetDevResource(CUdevice device,
+                                        CUdevResource *resource,
+                                        CUdevResourceType type);
+CUresult CUDAAPI cuCtxGetDevResource(CUcontext hCtx, CUdevResource *resource,
+                                     CUdevResourceType type);
+CUresult CUDAAPI cuGreenCtxGetDevResource(CUgreenCtx hCtx,
+                                          CUdevResource *resource,
+                                          CUdevResourceType type);
+CUresult CUDAAPI cuDevSmResourceSplitByCount(CUdevResource *result,
+                                             unsigned int *nbGroups,
+                                             const CUdevResource *input,
+                                             CUdevResource *remaining,
+                                             unsigned int flags,
+                                             unsigned int minCount);
+CUresult CUDAAPI cuDevResourceGenerateDesc(CUdevResourceDesc *phDesc,
+                                           CUdevResource *resources,
+                                           unsigned int nbResources);
+CUresult CUDAAPI cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent);
+CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent);
+CUresult CUDAAPI cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx);
+CUresult CUDAAPI cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
+                                        unsigned int flags, int priority);
+
 
 /**
  * \defgroup CUDA_ERROR Error Handling

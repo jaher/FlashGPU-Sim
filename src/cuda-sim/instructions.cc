@@ -5084,8 +5084,7 @@ static void multimem_exec(const ptx_instruction *pI, ptx_thread_info *thread,
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = global_space;
 }
-void multimem_ld_reduce_impl(const ptx_instruction *pI,
-                             ptx_thread_info *thread) {
+void multimem_ld_reduce_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   multimem_exec(pI, thread, 0);
 }
 void multimem_st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {

@@ -1882,14 +1882,7 @@ ptx_instruction::ptx_instruction(
       case IM2COL_W128_OPTION:
       case IM2COL_NO_OFFS_OPTION:
       case IM2COL_NO_OFFS_W_OPTION:
-      case FRACTIONAL_OPTION:
-      case RANGE_OPTION:
       case FABRIC_OPTION:
-      case CVT_OPTION:
-      case EVICT_LAST_OPTION:
-      case EVICT_NORMAL_OPTION:
-      case EVICT_FIRST_OPTION:
-      case EVICT_UNCHANGED_OPTION:
       case GLOBAL_ADDRESS_OPTION:
       case RANK_OPTION:
       case BOX_DIM_OPTION:
