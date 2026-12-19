@@ -675,9 +675,13 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == CLC_QUERY_IS_CANCELED_OP) ||
             (g_opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
             (g_opcode == DP4A_OP) || (g_opcode == DP2A_OP) ||
-            (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
-        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax, dp2a, "
-        "dp4a and clusterlaunchcontrol.query_cancel can have "
+            (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP) ||
+            (g_opcode == VADD_OP) || (g_opcode == VSUB_OP) ||
+            (g_opcode == VABSDIFF_OP) || (g_opcode == VMAD_OP) ||
+            (g_opcode == VSET_OP) || (g_opcode == VSHL_OP) ||
+            (g_opcode == VSHR_OP),
+        "only cvt, set, slct, tex, mma, fma, wgmma, video ops, dp2a, dp4a "
+        "and clusterlaunchcontrol.query_cancel can have "
         "more than one type specifier.");
   }
   g_scalar_type_spec = type_spec;
