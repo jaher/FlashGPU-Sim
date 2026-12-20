@@ -61,6 +61,7 @@ class ptx_recognizer;
 #include "../gpgpu-sim/flash/elect.h"
 #include "../gpgpu-sim/flash/cluster_launch_control.h"
 #include "../gpgpu-sim/flash/mbarrier.h"
+#include "../gpgpu-sim/flash/fabric_endpoint.h"
 #include "../gpgpu-sim/flash/ld_st_matrix.h"
 #include "../gpgpu-sim/flash/tcgen05.h"
 #include "../gpgpu-sim/flash/tma.h"
@@ -5654,6 +5655,14 @@ void multimem_st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 void multimem_red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   multimem_exec(pI, thread, 2);
+}
+void fabric_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  flash_gpgpu_sim::handle_fabric_inst(pI, thread);
+}
+void multimem_cp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  printf("GPGPU-Sim ERROR: multimem.cp not implemented (fail-closed): %s\n",
+         pI->to_string().c_str());
+  abort();
 }
 
 

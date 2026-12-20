@@ -2,6 +2,7 @@
 #include "tb_cluster.h"
 
 #include "../../cuda-sim/ptx_ir.h"
+#include "../../libcuda/gpgpu_context.h"
 #include "../../cuda-sim/ptx_sim.h"
 #include "../gpu-sim.h"
 #include "../shader.h"
@@ -69,7 +70,8 @@ uint64_t mbarrier_result_release_cycle(uint64_t issue_cycle,
 
 void mbarrier_manager_t::init(gpgpu_sim *gpu,
                               const thread_index_t &thread_index, uint64_t addr,
-                              int expected_count, bool initial_parity) {
+                              int expected_count, bool initial_parity,
+                              bool layout_v1) {
   auto key = std::make_pair(thread_index.sw_cta_id, addr);
   auto existing = addr_to_mbarrier_map.find(key);
   if (existing != addr_to_mbarrier_map.end()) {
@@ -81,6 +83,11 @@ void mbarrier_manager_t::init(gpgpu_sim *gpu,
     mbarrier->m_pending_arrival_count = expected_count;
     mbarrier->m_tx_count = 0;
     mbarrier->m_phase = initial_parity;
+    mbarrier->m_layout_v1 = layout_v1;
+    mbarrier->m_conditional_phase = initial_parity;
+    mbarrier->m_report = 0;
+    mbarrier->m_completed_report = 0;
+    mbarrier->m_completion_held = false;
     mbarrier->m_waiting_warps.clear();
     mbarrier->m_remote_waiters.clear();
     GPPRINTF_GPU(gpu, MBAR,
@@ -98,6 +105,8 @@ void mbarrier_manager_t::init(gpgpu_sim *gpu,
                                         expected_count));
   assert(ret.second && "mbarrier at the same address already exists");
   ret.first->second->m_phase = initial_parity;
+  ret.first->second->m_layout_v1 = layout_v1;
+  ret.first->second->m_conditional_phase = initial_parity;
 
   GPPRINTF_GPU_CORE(
       gpu, thread_index.sm_id, MBAR,
@@ -105,6 +114,49 @@ void mbarrier_manager_t::init(gpgpu_sim *gpu,
       "expected count %u\n",
       thread_index.sw_cta_id, thread_index.sw_warp_id, (unsigned long long)addr,
       expected_count);
+}
+
+bool mbarrier_manager_t::check_layout(const thread_index_t &thread_index,
+                                      uint64_t addr, bool layout_v1) const {
+  auto it = addr_to_mbarrier_map.find(
+      std::make_pair(thread_index.sw_cta_id, addr));
+  assert(it != addr_to_mbarrier_map.end() &&
+         "mbarrier.check_layout on uninitialized mbarrier");
+  return it->second->m_layout_v1 == layout_v1;
+}
+
+bool mbarrier_manager_t::layout_v1(const thread_index_t &thread_index,
+                                   uint64_t addr) const {
+  auto it = addr_to_mbarrier_map.find(
+      std::make_pair(thread_index.sw_cta_id, addr));
+  return it != addr_to_mbarrier_map.end() && it->second->m_layout_v1;
+}
+
+void mbarrier_manager_t::set_report(const thread_index_t &thread_index,
+                                    uint64_t addr, uint8_t report) {
+  auto *mbarrier = get_mbarrier(thread_index.sw_cta_id, addr);
+  // Functional execution does not register mbarriers with the manager;
+  // there is no phase state to report on in that path.
+  if (!mbarrier) return;
+  assert(mbarrier->m_layout_v1 && "report requires a layout::v1 mbarrier");
+  if (report != 0) mbarrier->m_report = report;
+}
+
+bool mbarrier_manager_t::test_wait_phase(gpgpu_sim *gpu,
+                                         const thread_index_t &thread_index,
+                                         uint64_t addr, int parity,
+                                         bool conditional,
+                                         uint8_t *report_out) const {
+  auto it = addr_to_mbarrier_map.find(
+      std::make_pair(thread_index.sw_cta_id, addr));
+  assert(it != addr_to_mbarrier_map.end() &&
+         "mbarrier to wait on does not exist");
+  const auto *mbarrier = it->second.get();
+  if (report_out) *report_out = mbarrier->m_completed_report;
+  const int phase =
+      conditional ? mbarrier->m_conditional_phase : mbarrier->m_phase;
+  (void)gpu;
+  return parity != (phase & 1);
 }
 
 void mbarrier_manager_t::inval(gpgpu_sim *gpu,
@@ -239,6 +291,10 @@ std::set<int> mbarrier_manager_t::try_advance(
     std::set<int> released_warps = mbarrier->m_waiting_warps;
     mbarrier->m_waiting_warps.clear();
     mbarrier->m_pending_arrival_count = mbarrier->m_expected_count;
+    mbarrier->m_completed_report = mbarrier->m_layout_v1 ? mbarrier->m_report : 0;
+    if (!mbarrier->m_layout_v1 || mbarrier->m_report == 0)
+      mbarrier->m_conditional_phase = mbarrier->m_phase + 1;
+    mbarrier->m_report = 0;
     mbarrier->m_phase++;
     GPPRINTF_GPU_CORE(gpu, thread_index.sm_id, MBAR,
                       "CTA %d Warp %d mbarrier.id %d at 0x%llx all arrived, "
@@ -542,6 +598,15 @@ void complete_tx_for_red_async(ptx_thread_info *thread, uint64_t raw_addr,
                      static_cast<uint32_t>(offset),
                      cluster_mbar_op::COMPLETE_TX, bytes);
 }
+
+void fabric_complete_tx(ptx_thread_info *thread, uint64_t raw_addr,
+                        uint32_t count, uint8_t report) {
+  auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+  if (!core) return;  // functional execution: no barrier manager
+  // Fabric mbarriers are .shared::cta on the issuing CTA.
+  core->fabric_report_complete_mbarrier(
+      thread->get_hw_ctaid(), static_cast<uint32_t>(raw_addr), count, report);
+}
 } // namespace flash_gpgpu_sim
 
 void handle_mbarrier_inst(const ptx_instruction *pIin,
@@ -675,6 +740,15 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
                                       uint32_t time_hint_ns = 0) {
     resolve_and_fill_mbar_info(addr, count, parity, has_time_hint,
                                time_hint_ns);
+    inst_t::mbarrier_info_t info = pI->get_mbarrier_info(laneid);
+    for (int option : pI->get_options()) {
+      if (option == LAYOUT_V1_OPTION) info.layout_v1 = true;
+      if (option == PHASE_TYPE_CONDITIONAL_OPTION)
+        info.phase_conditional = true;
+    }
+    // Report form: dst is a pipe operand p|reportPredicate.
+    info.has_report = pI->dst().get_double_operand_type() == -1;
+    pI->set_mbarrier_info(laneid, info);
   };
 
   if (bar_op == INIT_OPTION) {
@@ -686,6 +760,23 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
     assert(is_shared_level(&addr) && "Only support shared mbarrier");
     auto expected_count = get_u32_value(expected_count_op);
     assert(expected_count > 0 && "expected count must be positive");
+    {
+      bool layout_v1 = false, layout_v0 = false;
+      for (int option : pI->get_options()) {
+        layout_v1 |= option == LAYOUT_V1_OPTION;
+        layout_v0 |= option == LAYOUT_V0_OPTION;
+      }
+      if (layout_v1 && layout_v0) {
+        printf("GPGPU-Sim ERROR: mbarrier.init with both .layout::v0 and "
+               ".layout::v1\n");
+        abort();
+      }
+      if (layout_v1 && expected_count > 511) {
+        printf("GPGPU-Sim ERROR: mbarrier.init.layout::v1 expected count "
+               "%u exceeds 511\n", expected_count);
+        abort();
+      }
+    }
     set_thread_mbarrier_info(addr, expected_count, false);
     if (pI->get_mbarrier_info(laneid).is_remote) {
       printf("GPGPU-Sim ERROR: mbarrier.init on remote DSM address is not "
@@ -700,16 +791,25 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
         ctaid, hw_tid, laneid, addr, expected_count);
   } else if (bar_op == TRY_WAIT_OPTION) {
 
-    assert((pI->get_num_operands() == 3 || pI->get_num_operands() == 4) &&
+    const bool report_form = pI->dst().get_double_operand_type() == -1;
+    assert((pI->get_num_operands() >= 3 && pI->get_num_operands() <= 5) &&
            "mbarrier.try_wait expects predicate, address, parityOrState, and "
            "optional suspendTimeHint");
 
-    const operand_info &addr_op = pI->src1();
-    const operand_info &parity_op = pI->src2();
-    const bool has_timeout = pI->get_num_operands() == 4;
+    // Report form: p|rp{, reportValue}, [addr], parity{, hint}.  The
+    // address operand is the memory operand; reportValue (when present)
+    // precedes it and shifts the remaining operands by one.
+    const int base = (report_form && pI->get_num_operands() >= 4 &&
+                      pI->src1().get_type() != memory_t)
+                         ? 1
+                         : 0;
+    const operand_info &addr_op = base ? pI->src2() : pI->src1();
+    const operand_info &parity_op = base ? pI->src3() : pI->src2();
+    const bool has_timeout =
+        pI->get_num_operands() == (unsigned)(4 + base);
     unsigned timeout_hint = 0;
     if (has_timeout)
-      timeout_hint = get_u32_value(pI->src3());
+      timeout_hint = get_u32_value(base ? pI->src4() : pI->src3());
     uint64_t raw_addr = get_mbar_addr(addr_op);
     uint32_t addr32 = static_cast<uint32_t>(raw_addr);
     unsigned owner = 0;
@@ -731,8 +831,8 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
                                              thread, 0)
                        .u64) &
                1);
-    const bool has_time_hint = pI->get_num_operands() == 4;
-    const uint32_t time_hint_ns = has_time_hint ? get_u32_value(pI->src3()) : 0;
+    const bool has_time_hint = has_timeout;
+    const uint32_t time_hint_ns = timeout_hint;
 
     GPPRINTF_GPU_CORE(
         thread->get_gpu(), thread->get_hw_sid(), MBAR,
@@ -744,6 +844,19 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
     // offset and the wait is then looked up on the issuer CTA.
     resolve_and_fill_mbar_info(raw_addr, (unsigned)-1, parity, has_time_hint,
                                time_hint_ns);
+    {
+      inst_t::mbarrier_info_t info = pI->get_mbarrier_info(laneid);
+      for (int option : pI->get_options())
+        if (option == PHASE_TYPE_CONDITIONAL_OPTION)
+          info.phase_conditional = true;
+      info.has_report = report_form;
+      pI->set_mbarrier_info(laneid, info);
+      if (info.phase_conditional && !pI->parity_op()) {
+        printf("GPGPU-Sim ERROR: mbarrier.try_wait.phase_type::conditional "
+               "requires .parity\n");
+        abort();
+      }
+    }
 
     // Predicate writeback is owned by barrier_set_t's initial test / pending
     // wait state.  Writing a provisional value here would let functional and
@@ -753,19 +866,39 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
     // mbarrier.test_wait{.parity} pred, [addr], parityOrState:
     // non-blocking phase query; the state form's token encodes the
     // phase generation in its low bits, so parity is bit 0.
-    assert(pI->get_num_operands() == 3);
-    uint64_t raw_addr = get_mbar_addr(pI->src1());
+    const bool report_form = pI->dst().get_double_operand_type() == -1;
+    assert(pI->get_num_operands() == 3 || pI->get_num_operands() == 4);
+    const int base = (report_form && pI->get_num_operands() == 4 &&
+                      pI->src1().get_type() != memory_t)
+                         ? 1
+                         : 0;
+    const operand_info &addr_op = base ? pI->src2() : pI->src1();
+    const operand_info &parity_op = base ? pI->src3() : pI->src2();
+    uint64_t raw_addr = get_mbar_addr(addr_op);
     uint32_t parity;
     if (pI->parity_op()) {
-      parity = get_u32_value(pI->src2()) & 1;
+      parity = get_u32_value(parity_op) & 1;
     } else {
       parity = static_cast<uint32_t>(
-                   thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE,
+                   thread->get_operand_value(parity_op, parity_op, U64_TYPE,
                                              thread, 0)
                        .u64) &
                1;
     }
     resolve_and_fill_mbar_info(raw_addr, (unsigned)-1, parity != 0);
+    {
+      inst_t::mbarrier_info_t info = pI->get_mbarrier_info(laneid);
+      for (int option : pI->get_options())
+        if (option == PHASE_TYPE_CONDITIONAL_OPTION)
+          info.phase_conditional = true;
+      info.has_report = report_form;
+      pI->set_mbarrier_info(laneid, info);
+      if (info.phase_conditional && !pI->parity_op()) {
+        printf("GPGPU-Sim ERROR: mbarrier.test_wait.phase_type::conditional "
+               "requires .parity\n");
+        abort();
+      }
+    }
     assert(!pI->get_mbarrier_info(laneid).is_remote &&
            "mbarrier.test_wait is only valid on shared::cta");
   } else if (bar_op == COMPLETE_TX_OPTION) {
@@ -866,6 +999,20 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
       abort();
     }
 
+  } else if (bar_op == CHECK_LAYOUT_OPTION) {
+    assert(pI->get_num_operands() == 2);
+    uint32_t addr = get_u32_value(pI->src1());
+    bool want_v1 = false, want_v0 = false;
+    for (int option : pI->get_options()) {
+      want_v1 |= option == LAYOUT_V1_OPTION;
+      want_v0 |= option == LAYOUT_V0_OPTION;
+    }
+    if (want_v1 == want_v0) {
+      printf("GPGPU-Sim ERROR: mbarrier.check_layout requires exactly one "
+             "of .layout::v0/.layout::v1\n");
+      abort();
+    }
+    set_thread_mbarrier_info(addr, want_v1 ? 1 : 0, false);
   } else if (bar_op == INVAL_OPTION) {
 
     assert(pI->get_num_operands() == 1);
@@ -1011,6 +1158,21 @@ void barrier_set_t::finish_mbarrier_wait(unsigned warp_id, const char *reason) {
     pred.pred = wait.lanes[lane].result ? 0 : 1;
     thread->set_operand_value(wait.static_inst->dst(), pred, PRED_TYPE, thread,
                               wait.static_inst);
+    if (wait.lanes[lane].has_report && wait.lanes[lane].result) {
+      operand_info rp(wait.static_inst->dst().vec_symbol(1),
+                      GPGPU_Context());
+      ptx_reg_t rpred;
+      rpred.pred = wait.lanes[lane].report != 0 ? 0 : 1;
+      thread->set_operand_value(rp, rpred, PRED_TYPE, thread,
+                                wait.static_inst);
+      if (wait.static_inst->get_num_operands() >= 4 &&
+          wait.static_inst->src1().get_type() != memory_t) {
+        ptx_reg_t rval;
+        rval.u32 = wait.lanes[lane].report;
+        thread->set_operand_value(wait.static_inst->src1(), rval, B8_TYPE,
+                                  thread, wait.static_inst);
+      }
+    }
     m_mbarrier_manager.cancel_wait(wait.sw_cta_id, wait.lanes[lane].addr,
                                    warp_id);
   }
@@ -1213,8 +1375,9 @@ void barrier_set_t::cycle() {
       if (!lane_wait.active || lane_wait.resolved)
         continue;
 
-      const bool complete = m_mbarrier_manager.test_wait(
-          m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity);
+      const bool complete = m_mbarrier_manager.test_wait_phase(
+          m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity,
+          lane_wait.phase_conditional, &lane_wait.report);
       const flash_gpgpu_sim::mbarrier_recheck_action_t action =
           flash_gpgpu_sim::mbarrier_classify_recheck(complete, now,
                                                      lane_wait.deadline_cycle);
@@ -1366,6 +1529,29 @@ void barrier_set_t::try_complete_tx_if_pending(unsigned cta_id,
       m_shader->get_gpu(), thread_index, mbarrier_addr, completed_tx_count);
   // Suspended PTX waits must recheck the phase and write their predicate.
   // Native waits use the release fallback inside this notification helper.
+  notify_mbarrier_phase_change(released_warps);
+  notify_remote_waiters(cta_id, mbarrier_addr);
+}
+
+void barrier_set_t::fabric_report_complete(unsigned cta_id,
+                                           uint32_t mbarrier_addr,
+                                           uint32_t completed_tx_count,
+                                           uint8_t report) {
+  cta_to_warp_t::iterator w = m_cta_to_warps.find(cta_id);
+  if (w == m_cta_to_warps.end()) return;
+  unsigned warp_id = (unsigned)-1;
+  for (unsigned i = 0; i < m_max_warps_per_core; i++)
+    if (w->second.test(i)) { warp_id = i; break; }
+  if (warp_id == (unsigned)-1) return;
+  auto logical_cta_id = m_shader->get_logical_cta_id(warp_id);
+  auto logical_warp_id = m_shader->get_cta_warp_id(warp_id);
+  flash_gpgpu_sim::mbarrier_manager_t::thread_index_t thread_index{
+      (int)cta_id, (int)warp_id, logical_cta_id, logical_warp_id,
+      static_cast<int>(m_shader->get_sid())};
+  if (report != 0)
+    m_mbarrier_manager.set_report(thread_index, mbarrier_addr, report);
+  auto released_warps = m_mbarrier_manager.try_complete_tx_if_pending(
+      m_shader->get_gpu(), thread_index, mbarrier_addr, completed_tx_count);
   notify_mbarrier_phase_change(released_warps);
   notify_remote_waiters(cta_id, mbarrier_addr);
 }
@@ -1530,9 +1716,11 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       const auto &mbar_info = dynamic_inst->get_mbarrier_info(lane);
       if (!is_valid_mbarrier_info(mbar_info))
         continue;
-      const bool complete = m_mbarrier_manager.test_wait(
+      uint8_t report = 0;
+      const bool complete = m_mbarrier_manager.test_wait_phase(
           m_shader->get_gpu(), thread_index, mbar_info.bar_id,
-          mbar_info.bar_parity ? 1 : 0);
+          mbar_info.bar_parity ? 1 : 0, mbar_info.phase_conditional,
+          &report);
       ptx_thread_info *thread =
           m_shader->get_thread_info()[warp_id *
                                           m_shader->get_config()->warp_size +
@@ -1541,6 +1729,22 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       pred.pred = complete ? 0 : 1;  // PTXPlus: 0 = true, 1 = false
       thread->set_operand_value(pI->dst(), pred, PRED_TYPE, thread,
                                 const_cast<ptx_instruction *>(pI));
+      if (mbar_info.has_report && complete) {
+        // dst is p|reportPredicate; optional reportValue is src1 when
+        // the address operand shifted to src2.
+        operand_info rp(pI->dst().vec_symbol(1), GPGPU_Context());
+        ptx_reg_t rpred;
+        rpred.pred = report != 0 ? 0 : 1;
+        thread->set_operand_value(rp, rpred, PRED_TYPE, thread,
+                                  const_cast<ptx_instruction *>(pI));
+        if (pI->get_num_operands() == 4 &&
+            pI->src1().get_type() != memory_t) {
+          ptx_reg_t rval;
+          rval.u32 = report;
+          thread->set_operand_value(pI->src1(), rval, B8_TYPE, thread,
+                                    const_cast<ptx_instruction *>(pI));
+        }
+      }
     }
     return;
   }
@@ -1611,7 +1815,7 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       auto expected_count = mbar_info.bar_count;
 
       m_mbarrier_manager.init(m_shader->get_gpu(), thread_index, addr,
-                              expected_count);
+                              expected_count, false, mbar_info.layout_v1);
     }
     return;
 
@@ -1712,10 +1916,13 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       lane_wait.parity = mbar_info.bar_parity;
       lane_wait.has_time_hint = mbar_info.bar_has_time_hint;
       lane_wait.time_hint_ns = mbar_info.bar_time_hint_ns;
+      lane_wait.phase_conditional = mbar_info.phase_conditional;
+      lane_wait.has_report = mbar_info.has_report;
       wait.has_no_hint = wait.has_no_hint || !lane_wait.has_time_hint;
 
-      const bool complete = m_mbarrier_manager.test_wait(
-          m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity);
+      const bool complete = m_mbarrier_manager.test_wait_phase(
+          m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity,
+          lane_wait.phase_conditional, &lane_wait.report);
       const bool latch_initial_predicate =
           flash_gpgpu_sim::mbarrier_latches_initial_predicate(
               lane_wait.has_time_hint,
@@ -1944,6 +2151,21 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
 
       auto addr = mbar_info.bar_id;
       m_mbarrier_manager.inval(m_shader->get_gpu(), thread_index, addr);
+    }
+    return;
+  } else if (bar_op == CHECK_LAYOUT_OPTION) {
+    for (unsigned lane = 0; lane < warp_size; lane++) {
+      if (!active_mask.test(lane)) continue;
+      const auto &mbar_info = dynamic_inst->get_mbarrier_info(lane);
+      if (!is_valid_mbarrier_info(mbar_info)) continue;
+      const bool match = m_mbarrier_manager.check_layout(
+          thread_index, mbar_info.bar_id, mbar_info.bar_count != 0);
+      ptx_thread_info *thread =
+          m_shader->get_thread_info()[warp_id * warp_size + lane];
+      ptx_reg_t pred;
+      pred.pred = match ? 0 : 1;
+      thread->set_operand_value(pI->dst(), pred, PRED_TYPE, thread,
+                                const_cast<ptx_instruction *>(pI));
     }
     return;
   }
