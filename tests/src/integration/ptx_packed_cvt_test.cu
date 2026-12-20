@@ -8,7 +8,7 @@
 // lower lane. Hand-derived codes:
 //   e4m3: 1.0=0x38 2.0=0x40 448(MAX)=0x7e NaN=0x7f -1.0=0xb8
 //         1.0625 ties-to-even -> 1.0 (0x38); 1.1875 ties -> 1.25 (0x3a)
-//   e5m2: 1.0=0x3c 2.0=0x40 MAX=0x7b quiet NaN=0x7e -2.0=0xc0
+//   e5m2: 1.0=0x3c 2.0=0x40 MAX=0x7b canonical NaN=0x7f -2.0=0xc0
 //   e2m1: 1.0=0x2 6.0(MAX)=0x7 -6.0=0xf 0.25 ties-to-even -> 0.0
 //         0.75 ties-to-even -> 1.0 (0x2); NaN -> +MAX (0x7)
 //   relu: negative lane -> +0, NaN lane -> canonical NaN.
@@ -39,7 +39,7 @@ __global__ void cvt_kernel(uint32_t *out) {
   r = h; out[4] = r;  // 0x3cc0
   asm volatile("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(h)
                : "f"(inf), "f"(nan));
-  r = h; out[5] = r;  // 0x7b7e
+  r = h; out[5] = r;  // 0x7b7f
   asm volatile("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %1, %2; cvt.u32.u8 %0, t; }" : "=r"(r)
                : "f"(1.0f), "f"(6.0f));
   out[6] = r;  // 0x27
@@ -71,7 +71,7 @@ TEST(PtxPackedCvtTest, NarrowPackedConversions) {
   ASSERT_EQ(cudaMemcpy(h, d, sizeof(h), cudaMemcpyDeviceToHost), cudaSuccess);
   cudaFree(d);
   const uint32_t expected[12] = {0x3840u, 0x7e7fu, 0x383au, 0x007fu,
-                                 0x3cc0u, 0x7b7eu, 0x27u,   0x77u,
+                                 0x3cc0u, 0x7b7fu, 0x27u,   0x77u,
                                  0x02u,   0x40003c00u, 0x3c004600u, 0x4038u};
   for (int i = 0; i < 12; ++i) EXPECT_EQ(h[i], expected[i]) << "case " << i;
 #else
