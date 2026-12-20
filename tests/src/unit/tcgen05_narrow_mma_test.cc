@@ -415,6 +415,38 @@ TEST(Tcgen05Mxf4K96Test, ComputeChunkBoundaries) {
                    1, TCGEN05_MMA_KIND_MXF4NVF4,
                    TCGEN05_SCALE_QUALIFIER_VEC_4X, 103),
                "scale_vec");
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(8, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_2X, 107),
+               "scale_vec");
+  // Dense K=96 with cta_group::2 requires M=256 (PTX Table 48); M=128 fails closed.
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(16, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   2, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_BLOCK32, 103),
+               "M=256");
+  // .kind::i8 is legal on sm_100a/sm_101a/sm_110a and fails closed on
+  // sm_103a/sm_107a/sm_120 directly in descriptor decode.
+  const uint32_t i8_desc =
+      narrow_idesc(128, 16, TCGEN05_I8_FORMAT_S8, TCGEN05_I8_FORMAT_S8, 2);
+  EXPECT_EQ(tcgen05_decode_narrow_mma_descriptor(
+                i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, 100)
+                .kind,
+            TCGEN05_MMA_KIND_I8);
+  EXPECT_EQ(tcgen05_decode_narrow_mma_descriptor(
+                i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, 110)
+                .kind,
+            TCGEN05_MMA_KIND_I8);
+  for (unsigned cc : {103u, 107u, 120u}) {
+    EXPECT_DEATH(tcgen05_decode_narrow_mma_descriptor(
+                     i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, cc),
+                 "kind::i8");
+  }
 }
 
 TEST(Tcgen05ScaleTmemTest, K96SpillLayout) {

@@ -6619,17 +6619,40 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
   // cannot be specified for the three-input operation. Previously
   // integer forms silently dropped the third input and the other
   // float forms executed a form PTX does not define.
-  if (num_operands == 4 && i_type != F32_TYPE) {
+  if (num_operands == 4) {
+    const unsigned ptx_target = thread->get_ptx_version().target();
+    if (ptx_target < 100) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s requires sm_100 or "
+              "higher (target sm_%u, fail-closed): %s\n",
+              maximum ? "max" : "min", ptx_target, pI->to_string().c_str());
+      abort();
+    }
+    if (i_type != F32_TYPE) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s is .f32 only "
+              "(fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+    if (mods.xorsign) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s.xorsign.f32 is "
+              "illegal (fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+    if (pI->relu_mode()) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s.relu.f32 is "
+              "illegal (fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+  } else if (pI->relu_mode() && i_type != S32_TYPE && i_type != S16X2_TYPE) {
     fprintf(stderr,
-            "GPGPU-Sim PTX: ERROR ** three-input %s is .f32 only "
+            "GPGPU-Sim PTX: ERROR ** .relu on %s requires .s32/.s16x2 "
             "(fail-closed): %s\n",
-            maximum ? "max" : "min", pI->to_string().c_str());
-    abort();
-  }
-  if (num_operands == 4 && mods.xorsign) {
-    fprintf(stderr,
-            "GPGPU-Sim PTX: ERROR ** three-input %s.xorsign.f32 is "
-            "illegal (fail-closed): %s\n",
             maximum ? "max" : "min", pI->to_string().c_str());
     abort();
   }
@@ -6669,6 +6692,7 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
       break;
     case S32_TYPE:
       d.s32 = maximum ? MY_MAX_I(a.s32, b.s32) : MY_MIN_I(a.s32, b.s32);
+      if (pI->relu_mode() && d.s32 < 0) d.s32 = 0;
       break;
     case S64_TYPE:
       d.s64 = maximum ? MY_MAX_I(a.s64, b.s64) : MY_MIN_I(a.s64, b.s64);

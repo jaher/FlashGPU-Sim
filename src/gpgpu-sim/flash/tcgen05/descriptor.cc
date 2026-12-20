@@ -410,10 +410,16 @@ uint32_t tcgen05_narrow_format_bits(uint8_t format) {
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
                                      tcgen05_mma_kind_t kind, bool sparse,
-                                     bool ws) {
+                                     bool ws, unsigned compute_capability) {
   if (kind != TCGEN05_MMA_KIND_F8F6F4 && kind != TCGEN05_MMA_KIND_I8)
     fail("tcgen05_decode_narrow_mma_descriptor: kind must be f8f6f4 "
          "or i8");
+  // .kind::i8 is legal only on sm_100a/sm_101a/sm_110a; it is removed
+  // on sm_103a (Blackwell Ultra), sm_107a, and sm_120 (warp IMMA remains).
+  if (kind == TCGEN05_MMA_KIND_I8 && compute_capability != 100 &&
+      compute_capability != 101 && compute_capability != 110)
+    fail("tcgen05.mma .kind::i8 is legal only on sm_100a/sm_101a/sm_110a "
+         "and is not supported on sm_103a/sm_107a/sm_120 (fail-closed)");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
@@ -537,14 +543,14 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
   if (((idesc >> 24) & 0x7) != 0)
     fail("tcgen05.mma block-scaled descriptor bits 24-26 (UE5M3 "
          "scale type / 128-lane scale layout) are not supported");
-  // .scale_vec::1X/2X/4X requires sm_100a; on sm_103a block-scaled
-  // forms must use .block16/.block32 (PTX 8.8 family split).
-  if (compute_capability == 103 &&
+  // .scale_vec::1X/2X/4X requires sm_100a; on sm_103a/sm_107a/sm_110a+
+  // block-scaled forms must use .block16/.block32 (PTX 8.8 family split).
+  if (compute_capability != 100 &&
       (scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_1X ||
        scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_2X ||
        scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_4X))
-    fail("tcgen05.mma .scale_vec::NX requires sm_100a; on sm_103a "
-         "use .block16/.block32 (fail-closed)");
+    fail("tcgen05.mma .scale_vec::NX requires sm_100a; use "
+         ".block16/.block32 on sm_103a/sm_107a/sm_110a+ (fail-closed)");
   const std::string shape_error =
       tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
                               decoded.n);

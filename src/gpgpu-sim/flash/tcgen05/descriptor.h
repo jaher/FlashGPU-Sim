@@ -168,7 +168,8 @@ uint32_t tcgen05_shared_matrix_address(const tcgen05_shared_descriptor_t &desc,
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
                                      tcgen05_mma_kind_t kind,
-                                     bool sparse = false, bool ws = false);
+                                     bool sparse = false, bool ws = false,
+                                     unsigned compute_capability = 100);
 
 // Decode a block-scaled instruction descriptor (.kind::mxf8f6f4,
 // .kind::mxf4 or .kind::mxf4nvf4; PTX ISA Tables 43/44), dense or
