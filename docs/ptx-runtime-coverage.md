@@ -183,3 +183,5 @@ Runtime/driver (missing, link fail-closed unless noted):
 - Non-null `cudaStreamSynchronize` is a no-op at base (fixed by #109);
   until it merges, host functions/callbacks are observed after
   `cudaDeviceSynchronize`.
+
+`tensormap.query.alloc_class_large` and the `.alloc_small`/`.alloc_large`/`.alloc_same` replace qualifiers (PTX 9.5) are modelled: the allocation class is stored in bit 1 of the descriptor oobFill word, a bare `global_address` replace resets it to small, `.alloc_same` preserves it, and the alloc-only replace forms set it without a value operand. The `.const`/`.param` query forms fail closed.

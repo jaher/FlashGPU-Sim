@@ -2474,7 +2474,7 @@ static void do_tma_transfer_plan(
 
   if (is_load) {
     const unsigned char *fill_pattern = g_oob_fill_table.get_pattern(
-        tensormap.fields.oobFill, dtype);
+        tensormap.fields.oobFill & 1u, dtype);
     for (uint32_t offset = 0; offset < tile_size;) {
       const uint32_t chunk = std::min(
           tile_size - offset, tma_oob_fill_table_t::CHUNK_SIZE);

@@ -250,7 +250,7 @@ inline std::string tma_validate_descriptor(const tensormap_descriptor_t &tm,
     return "invalid interleave layout";
   if (!tma_swizzle_mode_valid(f.swizzle))
     return "invalid swizzle mode";
-  if (f.oobFill > TMA_OOB_NAN)
+  if ((f.oobFill & ~2u) > TMA_OOB_NAN)
     return "invalid out-of-bounds fill mode";
   const uint32_t dims = tm.num_dims();
   const bool im2col = tma_mode_is_im2col(mode);
@@ -329,7 +329,7 @@ inline std::string tma_validate_descriptor(const tensormap_descriptor_t &tm,
   if (tm.is_subbyte()) {
     if (is_reduce)
       return "tensor reduction does not support sub-byte element types";
-    if (f.oobFill == TMA_OOB_NAN)
+    if ((f.oobFill & 1u) == TMA_OOB_NAN)
       return "OOB-NaN fill does not support sub-byte element types";
     if (f.interleave != TMA_INTERLEAVE_NONE)
       return "sub-byte element types do not support interleaved layout";
