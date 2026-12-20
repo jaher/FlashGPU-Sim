@@ -16,7 +16,7 @@ void register_sm90_functional_semantics(frontend &target);
 void register_sm120_functional_semantics(frontend &target);
 
 // Installs the Blackwell datacenter (sm100/sm103) functional ISA subset:
-// the same common/TMA/MMA set as sm120. Hopper
+// the same common/TMA/MMA/cluster-launch-control set as sm120. Hopper
 // warpgroup (HGMMA/QGMMA/IGMMA/BGMMA) forms are not registered and fail
 // closed in the frontend; tcgen05/TMEM forms likewise fail closed until
 // implemented.

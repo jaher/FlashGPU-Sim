@@ -10,6 +10,7 @@
 //   (+0 above -0) on a two-lane mask.
 namespace {
 __global__ void redux_kernel(uint32_t *out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   const unsigned lane = threadIdx.x;
   uint32_t r;
   asm volatile("redux.sync.add.s32 %0, %1, %2;" : "=r"(r)
@@ -63,10 +64,14 @@ __global__ void redux_kernel(uint32_t *out) {
   asm volatile("redux.sync.min.f32 %0, %1, %2;" : "=f"(fr)
                : "f"(zero), "r"(0x3u));
   out[14] = __float_as_uint(fr);  // -0
+#endif
 }
 }  // namespace
 
 TEST(PtxReduxSyncTest, IntegerAndFloatReductions) {
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+  if (prop.major < 10) GTEST_SKIP() << "requires compute capability 10.0+";
   uint32_t *d = nullptr;
   ASSERT_EQ(cudaMalloc(&d, 15 * sizeof(uint32_t)), cudaSuccess);
   redux_kernel<<<1, 32>>>(d);

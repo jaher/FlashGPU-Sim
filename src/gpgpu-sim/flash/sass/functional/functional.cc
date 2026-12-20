@@ -30,9 +30,8 @@ void register_blackwell_functional_semantics(frontend &target) {
   register_common_functional_semantics(target);
   functional_detail::register_tma_semantics(target);
   functional_detail::register_mma_semantics(target);
-  // Cluster Launch Control is sm_100+; the SASS frontend has no sm100
-  // architecture yet, so it registers with the Blackwell consumer set.
-  // SM90 must fail closed: ptxas rejects CLC below sm_100.
+  // Cluster Launch Control is sm_100+; SM90 must fail closed because ptxas
+  // rejects CLC below sm_100.
   functional_detail::register_cluster_launch_control_semantics(target);
 }
 

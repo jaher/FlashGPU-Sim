@@ -133,6 +133,9 @@ struct Node {
   dim3 block_dim = dim3(1, 1, 1);
   dim3 cluster_dim = dim3(0, 0, 0);
   bool has_cluster = false;
+  dim3 preferred_cluster_dim = dim3(0, 0, 0);
+  bool has_preferred_cluster = false;
+  int cluster_sched_policy = -1;
   unsigned shared_mem = 0;
   std::vector<KernelArg> args;
   // Stable pointers into args[i].bytes, rebuilt whenever args change, for
@@ -462,6 +465,9 @@ Graph *clone_graph_locked(Graph *source,
     node->block_dim = src->block_dim;
     node->cluster_dim = src->cluster_dim;
     node->has_cluster = src->has_cluster;
+    node->preferred_cluster_dim = src->preferred_cluster_dim;
+    node->has_preferred_cluster = src->has_preferred_cluster;
+    node->cluster_sched_policy = src->cluster_sched_policy;
     node->shared_mem = src->shared_mem;
     node->args = src->args;
     node->rebuild_arg_ptrs();
@@ -580,6 +586,19 @@ cudaError_t set_kernel_params_locked(Node *node,
                              cluster->second.clusterDim.y,
                              cluster->second.clusterDim.z);
   }
+  auto preferred =
+      node->attributes.find(cudaLaunchAttributePreferredClusterDimension);
+  if (preferred != node->attributes.end()) {
+    node->has_preferred_cluster = true;
+    node->preferred_cluster_dim = dim3(preferred->second.preferredClusterDim.x,
+                                       preferred->second.preferredClusterDim.y,
+                                       preferred->second.preferredClusterDim.z);
+  }
+  auto policy = node->attributes.find(
+      cudaLaunchAttributeClusterSchedulingPolicyPreference);
+  if (policy != node->attributes.end())
+    node->cluster_sched_policy =
+        (int)policy->second.clusterSchedulingPolicyPreference;
   return cudaSuccess;
 }
 
@@ -821,6 +840,12 @@ cudaError_t replay_node(Node *node, cudaStream_t stream) {
       if (node->has_cluster)
         ctx->api->g_cuda_launch_stack.back().set_cluster_dim(
             node->cluster_dim);
+      if (node->has_preferred_cluster)
+        ctx->api->g_cuda_launch_stack.back().set_preferred_cluster_dim(
+            node->preferred_cluster_dim);
+      if (node->cluster_sched_policy >= 0)
+        ctx->api->g_cuda_launch_stack.back().set_cluster_sched_policy(
+            node->cluster_sched_policy);
       for (auto &arg : node->args)
         cudaSetupArgumentInternal(arg.bytes.data(), arg.bytes.size(),
                                   arg.offset, ctx);
@@ -1858,12 +1883,25 @@ __host__ cudaError_t CUDARTAPI cudaGraphKernelNodeSetAttribute(
   Node *n = as_node(hNode);
   if (!valid_node(n) || !value || n->type != cudaGraphNodeTypeKernel)
     return g_last_cudaError = cudaErrorInvalidValue;
+  if (attr == cudaLaunchAttributeClusterSchedulingPolicyPreference &&
+      ((int)value->clusterSchedulingPolicyPreference < 0 ||
+       (int)value->clusterSchedulingPolicyPreference > 2))
+    return g_last_cudaError = cudaErrorInvalidValue;
   n->attributes[(int)attr] = *value;
   if (attr == cudaLaunchAttributeClusterDimension) {
     n->has_cluster = true;
     n->cluster_dim = dim3(value->clusterDim.x, value->clusterDim.y,
                           value->clusterDim.z);
   }
+  if (attr == cudaLaunchAttributePreferredClusterDimension) {
+    n->has_preferred_cluster = true;
+    n->preferred_cluster_dim = dim3(value->preferredClusterDim.x,
+                                    value->preferredClusterDim.y,
+                                    value->preferredClusterDim.z);
+  }
+  if (attr == cudaLaunchAttributeClusterSchedulingPolicyPreference)
+    n->cluster_sched_policy =
+        (int)value->clusterSchedulingPolicyPreference;
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -1879,6 +1917,9 @@ __host__ cudaError_t CUDARTAPI cudaGraphKernelNodeCopyAttributes(
   dst->attributes = src->attributes;
   dst->has_cluster = src->has_cluster;
   dst->cluster_dim = src->cluster_dim;
+  dst->preferred_cluster_dim = src->preferred_cluster_dim;
+  dst->has_preferred_cluster = src->has_preferred_cluster;
+  dst->cluster_sched_policy = src->cluster_sched_policy;
   return g_last_cudaError = cudaSuccess;
 }
 

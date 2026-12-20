@@ -14,6 +14,7 @@
 //   relu: negative lane -> +0, NaN lane -> canonical NaN.
 namespace {
 __global__ void cvt_kernel(uint32_t *out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   uint32_t r; uint16_t h;
   float nan = __int_as_float(0x7fc00000);
   float inf = __int_as_float(0x7f800000);
@@ -52,10 +53,14 @@ __global__ void cvt_kernel(uint32_t *out) {
   asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(h)
                : "r"(0x40003c00u));
   r = h; out[11] = r;  // 0x4038
+#endif
 }
 }  // namespace
 
 TEST(PtxPackedCvtTest, NarrowPackedConversions) {
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+  if (prop.major < 10) GTEST_SKIP() << "requires compute capability 10.0+";
   uint32_t *d = nullptr;
   ASSERT_EQ(cudaMalloc(&d, 12 * sizeof(uint32_t)), cudaSuccess);
   cvt_kernel<<<1, 1>>>(d);
