@@ -1,0 +1,8 @@
+[arch]
+nvcc_target = "sm_103a"
+config = "SM103_B300"
+
+[workloads]
+sources = [
+  "unit/ptx_timing_isolation_test.cc",
+]
