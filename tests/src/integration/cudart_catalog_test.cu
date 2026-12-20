@@ -15,7 +15,7 @@ void stream_callback(cudaStream_t, cudaError_t status, void *data) {
 }  // namespace
 
 TEST(CudartCatalog, CaptureMemPoolHostFuncAnd3D) {
-  // Capture queries report "not capturing"; capture itself fails explicitly.
+  // Capture queries report "not capturing"; an empty capture succeeds.
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
   cudaStreamCaptureStatus status = cudaStreamCaptureStatusActive;
@@ -26,10 +26,11 @@ TEST(CudartCatalog, CaptureMemPoolHostFuncAnd3D) {
             cudaSuccess);
   EXPECT_EQ(status, cudaStreamCaptureStatusNone);
   EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
-            (cudaError_t)900);
+            cudaSuccess);
   cudaGraph_t graph = nullptr;
-  EXPECT_EQ(cudaStreamEndCapture(stream, &graph), (cudaError_t)900);
-  EXPECT_EQ(graph, nullptr);
+  EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;
   EXPECT_EQ(cudaThreadExchangeStreamCaptureMode(&mode), cudaSuccess);
   EXPECT_EQ(mode, cudaStreamCaptureModeGlobal);

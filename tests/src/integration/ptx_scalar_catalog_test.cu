@@ -89,9 +89,9 @@ __global__ void scalar_catalog_kernel(const unsigned *input, unsigned *output) {
                : "=r"(d)
                : "r"((unsigned)-3), "r"(7u), "r"(100u));
   out[18] = d;  // 79
-  asm volatile("vset.eq.u32.u32 %0,%1,%2;" : "=r"(d) : "r"(a), "r"(a));
+  asm volatile("vset.u32.u32.eq %0,%1,%2;" : "=r"(d) : "r"(a), "r"(a));
   out[19] = d;  // 1
-  asm volatile("vset.lt.u32.s32 %0,%1,%2;"
+  asm volatile("vset.s32.u32.lt %0,%1,%2;"
                : "=r"(d)
                : "r"((unsigned)-1), "r"(1u));
   out[20] = d;  // 1

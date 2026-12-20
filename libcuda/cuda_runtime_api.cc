@@ -3868,6 +3868,12 @@ cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlagsInternal(
     // not care which stream this kernel runs at, just picked -1
     kernel_info_t result(gridDim, blockDim, entry, -1);
     result.set_dynamic_smem((unsigned)dynamicSMemSize);
+    // Apply the kernel's cache/carveout configuration (including any
+    // max-dynamic-shared-memory opt-in) before measuring occupancy, as
+    // a launch would; otherwise the query measures against whatever
+    // shared-memory carveout a previous kernel left configured.
+    if (entry)
+      context->get_device()->get_gpgpu()->set_cache_config(entry->get_name());
     // if(entry == NULL){
     //	*numBlocks = 1;
     //	return g_last_cudaError = cudaErrorUnknown;

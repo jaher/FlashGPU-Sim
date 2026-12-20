@@ -607,14 +607,26 @@ static std::vector<uint32_t> tcgen05_read_shared_words_matrix(
                       desc.stride_dimension_byte_offset, rows, words_per_row);
   }
 
+  // A descriptor with no swizzle and zero LBO/SBO carries no canonical
+  // layout information; like the MMA operand gathers, such a source
+  // tile is read linearized (row-major words).  Without this the
+  // canonical address collapses every group of eight rows onto the
+  // same 128-byte core (SBO=0), repeating rows 0-7 across the tile.
+  const bool linearized = desc.swizzle_mode == 0 &&
+                          desc.leading_dimension_byte_offset == 0 &&
+                          desc.stride_dimension_byte_offset == 0;
   std::vector<uint32_t> values(rows * words_per_row, 0);
   for (uint32_t row = 0; row < rows; ++row) {
     for (uint32_t word = 0; word < words_per_row; ++word) {
       const uint32_t byte_column = word * sizeof(uint32_t);
-      const uint32_t address = flash_gpgpu_sim::tcgen05_shared_matrix_address(
-                                   desc, row * row_stride, byte_column / 16,
-                                   /*mn_major=*/false, /*element_bytes=*/16) +
-                               byte_column % 16;
+      const uint32_t address =
+          linearized
+              ? desc.start_address +
+                    (row * words_per_row + word) * sizeof(uint32_t)
+              : flash_gpgpu_sim::tcgen05_shared_matrix_address(
+                    desc, row * row_stride, byte_column / 16,
+                    /*mn_major=*/false, /*element_bytes=*/16) +
+                    byte_column % 16;
       thread->m_shared_mem->read(address, sizeof(uint32_t),
                                  &values[row * words_per_row + word]);
     }
