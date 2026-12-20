@@ -390,7 +390,7 @@ TEST_F(PtxSchedulerGuidedTest, DifferingCompilerLocalCopiesUsePlainReorder) {
 TEST_F(PtxSchedulerGuidedTest, PlainFallbackWhenFunctionHasNoCoveredAnchor) {
   std::ofstream(rules_path) <<
       "[primary_opcode]\nex2.approx.ftz.f32 = MUFU.EX2\n"
-      "[policy]\nzero_primary_candidate = plain\nfallback = disabled\n";
+      "[policy]\nzero_primary_candidate = fatal\nfallback = disabled\n";
   EXPECT_EQ(schedule("guided_not_applicable",
                      "mov.u32 %a, %b;\n", {8}),
             (std::vector<unsigned>{8}));
