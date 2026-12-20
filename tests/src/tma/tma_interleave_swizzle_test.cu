@@ -86,6 +86,13 @@ __global__ void load_dump_store_kernel(const CUtensorMap *load_tmap,
 
 // 96-byte swizzle: copy the encoded descriptor into shared memory,
 // replace swizzle_mode with 4, publish it to global scratch, then load.
+// The assembler only accepts swizzle_mode value 4 on SM103-class targets.
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1030 && \
+    __CUDA_ARCH_LIST__ < 1100
+#define TEST_SWIZZLE96 1
+#endif
+
+#if defined(TEST_SWIZZLE96)
 __global__ void load_swizzle96_kernel(const CUtensorMap *load_tmap,
                                       uint8_t *global_scratch, uint8_t *dump,
                                       uint32_t *meta) {
@@ -133,6 +140,8 @@ __global__ void load_swizzle96_kernel(const CUtensorMap *load_tmap,
   for (int i = threadIdx.x; i < TILE_BYTES; i += blockDim.x)
     dump[i] = tile[i];
 }
+
+#endif  // TEST_SWIZZLE96
 
 CUtensorMap *upload_tmap(const CUtensorMap &host) {
   CUtensorMap *dev = nullptr;
@@ -381,6 +390,7 @@ TEST(TmaTraversalStrideTest, StridedRows) {
 }
 
 TEST(TmaSwizzleTest, Swizzle96ViaReplace) {
+#if defined(TEST_SWIZZLE96)
   constexpr int kCols = 96, kRows = 8;
   std::vector<uint8_t> host(kCols * kRows);
   for (int i = 0; i < kCols * kRows; i++)
@@ -425,6 +435,10 @@ TEST(TmaSwizzleTest, Swizzle96ViaReplace) {
   cudaFree(d_dump);
   cudaFree(d_meta);
   cudaFree(d_tmap);
+
+#else
+  GTEST_SKIP() << "96-byte swizzle requires SM103-class targets.";
+#endif
 }
 
 TEST(TmaSwizzleTest, AtomicitySubModesViaEncode) {
