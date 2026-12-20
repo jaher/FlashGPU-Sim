@@ -117,6 +117,9 @@ class ptx_recognizer;
 %token  U8_TYPE
 %token  U16_TYPE
 %token  U16X2_TYPE
+%token  U8X4_TYPE
+%token  S8X4_TYPE
+%token  S2F6X2_TYPE
 %token  S16X2_TYPE
 %token  U32_TYPE
 %token  U64_TYPE
@@ -745,6 +748,9 @@ scalar_type: S4_TYPE { recognizer->add_scalar_type_spec( S4_TYPE ); }
 	| U8_TYPE    { recognizer->add_scalar_type_spec( U8_TYPE ); }
 	| U16_TYPE   { recognizer->add_scalar_type_spec( U16_TYPE ); }
 	| U16X2_TYPE { recognizer->add_scalar_type_spec( U16X2_TYPE ); }
+	| U8X4_TYPE { recognizer->add_scalar_type_spec( U8X4_TYPE ); }
+	| S8X4_TYPE { recognizer->add_scalar_type_spec( S8X4_TYPE ); }
+	| S2F6X2_TYPE { recognizer->add_scalar_type_spec( S2F6X2_TYPE ); }
 	| S16X2_TYPE { recognizer->add_scalar_type_spec( S16X2_TYPE ); }
 	| U32_TYPE   { recognizer->add_scalar_type_spec( U32_TYPE ); }
 	| U64_TYPE   { recognizer->add_scalar_type_spec( U64_TYPE ); }

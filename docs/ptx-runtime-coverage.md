@@ -137,6 +137,12 @@ Implemented: `sin`/`cos.approx.2pi.ftz.f32` (input in cycles),
 `prefetch{.global}.L1::32B.valid_addr` (a hint; no architectural
 effect).  Misuses of these qualifiers fail closed at parse time.
 
+Packed integer/fixed-point types: `.s8x4`/`.u8x4` lane-wise
+`add`/`sub` (with `.sat` clamping), `min`/`max` (`.relu` on `.s8x4`)
+and `neg.s8x4`; `.s2f6x2` fixed-point `cvt` to/from `.f32` and
+`.bf16x2`, including `.relu` and `.scaled::n2::ue8m0`.  Other uses of
+these types fail closed at parse time.
+
 ## Honest remaining gaps
 
 PTX:

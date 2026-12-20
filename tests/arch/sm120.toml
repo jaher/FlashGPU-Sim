@@ -35,6 +35,7 @@ sources = [
   "core/ptx_movmatrix_test.cc",
   "core/ptx_bar_warp_test.cc",
   "core/ptx_small_modifiers_test.cc",
+  "core/ptx_packed_types_test.cc",
   "core/ptx_tcgen05_kind_bf16_test.cc",
   # Host-side simulator component tests.
   "unit/bulk_group_test.cc",

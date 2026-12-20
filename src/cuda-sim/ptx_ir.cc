@@ -1196,6 +1196,18 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 32;  // two s16 lanes packed in 32 bits
       basic_type = 1;
       return 25;
+    case U8X4_TYPE:
+      size = 32;  // four u8 lanes packed in 32 bits
+      basic_type = 0;
+      return 30;
+    case S8X4_TYPE:
+      size = 32;  // four s8 lanes packed in 32 bits
+      basic_type = 1;
+      return 31;
+    case S2F6X2_TYPE:
+      size = 16;  // two s2f6 fixed-point lanes packed in 16 bits
+      basic_type = -1;
+      return 32;
     case F32_TYPE:
       size = 32;
       basic_type = -1;
@@ -2126,6 +2138,17 @@ ptx_instruction::ptx_instruction(
     }
     if (m_noftz && opcode != ATOM_OP && opcode != RED_OP) {
       reject(".noftz outside atom/red");
+    }
+    if ((scalar == U8X4_TYPE || scalar == S8X4_TYPE) &&
+        !(opcode == ADD_OP || opcode == SUB_OP || opcode == MIN_OP ||
+          opcode == MAX_OP || (opcode == NEG_OP && scalar == S8X4_TYPE))) {
+      reject("packed .s8x4/.u8x4 form (only add/sub/min/max, neg.s8x4)");
+    }
+    if ((scalar == S2F6X2_TYPE ||
+         (m_scalar_type.size() == 2 &&
+          m_scalar_type.back() == S2F6X2_TYPE)) &&
+        opcode != CVT_OP) {
+      reject(".s2f6x2 form (only cvt)");
     }
     if (has_option(TWO_PI_OPTION) &&
         !((opcode == SIN_OP || opcode == COS_OP) &&
