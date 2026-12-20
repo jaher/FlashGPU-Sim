@@ -708,9 +708,44 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
 uint32_t tcgen05_shared_k_major_chunk_address(
     const tcgen05_shared_descriptor_t &desc, uint32_t matrix_row,
     uint32_t packed_k_byte, uint32_t row_bytes) {
-  assert(!desc.leading_dimension_absolute &&
-         "TCGen05 MMA absolute leading-dimension mode is not implemented");
   assert((packed_k_byte % 16) == 0);
+  if (desc.leading_dimension_absolute) {
+    // PTX ISA 9.7.18.3.1.2 (sm_103a K=48B absolute leading-dimension mode):
+    // splits 48B K-rows across two 128B-aligned swizzled chunks; chunk 0
+    // starts at start_address (up to the 128B line end) and chunk 1 starts
+    // at leading_dimension_byte_offset (absolute CTA SMEM address).
+    if (desc.swizzle_mode != 2)
+      fail("tcgen05 absolute leading-dimension mode requires 128B swizzle "
+           "(16B atomicity, swizzle_mode=2)");
+    if (desc.base_offset != 0)
+      fail("tcgen05 absolute leading-dimension mode requires base_offset == 0");
+    if (row_bytes != 48)
+      fail("tcgen05 absolute leading-dimension mode is defined for K=48B "
+           "(K=96 FP4) operands only");
+    const uint32_t start_off = desc.start_address & 0x7fu;
+    const uint32_t chunk0_bytes = 128u - start_off;
+    const uint32_t sbo = desc.stride_dimension_byte_offset != 0
+                             ? desc.stride_dimension_byte_offset
+                             : 8u * 128u;
+    if (packed_k_byte < chunk0_bytes) {
+      const uint32_t base = desc.start_address & ~0x7fu;
+      const uint32_t offset = (matrix_row / 8) * sbo +
+                              (matrix_row % 8) * 128u + start_off +
+                              packed_k_byte;
+      return apply_swizzle(base, offset, 128u);
+    }
+    const uint32_t chunk1_addr = desc.leading_dimension_byte_offset;
+    const uint32_t chunk1_off = chunk1_addr & 0x7fu;
+    const uint32_t k_in_chunk1 = packed_k_byte - chunk0_bytes;
+    if (chunk1_off + k_in_chunk1 >= 128u)
+      fail("tcgen05 absolute leading-dimension mode chunk 1 overflows 128B "
+           "boundary");
+    const uint32_t base = chunk1_addr & ~0x7fu;
+    const uint32_t offset = (matrix_row / 8) * sbo +
+                            (matrix_row % 8) * 128u + chunk1_off +
+                            k_in_chunk1;
+    return apply_swizzle(base, offset, 128u);
+  }
   assert(desc.swizzle_mode != 1 &&
          "TCGen05 128B-with-32B-atomicity swizzle is reserved for "
          "transposed tf32 operands and is not legal here");

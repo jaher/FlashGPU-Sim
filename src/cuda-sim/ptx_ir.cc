@@ -1874,6 +1874,18 @@ ptx_instruction::ptx_instruction(
       case EVICT_LAST_OPTION:
       case EVICT_UNCHANGED_OPTION:
       case EVICT_NO_ALLOCATE_OPTION: {
+        if (opcode == LD_OP || opcode == ST_OP) {
+          // PTX ISA 8.8 256-bit ld/st .level2::eviction_priority allows
+          // only normal/first/last; unchanged and no_allocate fail closed.
+          if (last_ptx_inst_option == EVICT_UNCHANGED_OPTION ||
+              last_ptx_inst_option == EVICT_NO_ALLOCATE_OPTION) {
+            printf("GPGPU-Sim PTX: ERROR ** ld/st .level2::eviction_priority "
+                   "forbids evict_unchanged/evict_no_allocate (fail-closed)\n");
+            fflush(stdout);
+            exit(1);
+          }
+          break;
+        }
         if (opcode != CREATEPOLICY_OP) break;
         const unsigned priority =
             last_ptx_inst_option == EVICT_NORMAL_OPTION    ? 0

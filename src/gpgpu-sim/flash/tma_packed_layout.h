@@ -238,7 +238,8 @@ inline void tma_subbyte_pack_group(uint32_t dtype, const uint8_t *smem,
 inline std::string tma_validate_descriptor(const tensormap_descriptor_t &tm,
                                            tma_load_mode mode, bool is_load,
                                            bool is_reduce,
-                                           const int32_t coords[5]) {
+                                           const int32_t coords[5],
+                                           unsigned compute_capability = 100) {
   const auto &f = tm.fields;
   if (f.tensorRank > 4)
     return "tensor rank exceeds 5 dimensions";
@@ -340,29 +341,45 @@ inline std::string tma_validate_descriptor(const tensormap_descriptor_t &tm,
       if (coords[0] % 32 != 0)
         return ".b4x16 first coordinate must be a multiple of 32 lanes";
     } else {
-      // Padded types: PTX fixes the inner extent at 128 lanes
-      // (64B for .b4x16_p64, 96B for .b6x16_p32/.b6p2x16).
+      // Padded types: PTX fixes the inner extent at 128 lanes on sm_100f
+      // (64B for .b4x16_p64, 96B for .b6x16_p32/.b6p2x16). On sm_103a,
+      // .b6p2x16 stores (.global.shared::cta) relax to 64 or 128 lanes
+      // (48B or 96B), 16B alignment, and allow 64B swizzle (PTX 9.7.10.29).
       if (!is_load && f.tensorDataType == TMA_DTYPE_B4X16_P64)
         return ".b4x16_p64 does not support the store direction";
-      if (inner_lanes != 128)
-        return "padded sub-byte inner dimension must be exactly 128 lanes";
-      if (f.globalDim[0] % 128 != 0)
-        return "padded sub-byte global dimension 0 must be a multiple "
-               "of 128 lanes";
-      if (coords[0] % 128 != 0)
-        return "padded sub-byte first coordinate must be a multiple "
-               "of 128 lanes";
-      if (f.globalAddress % 32 != 0)
-        return "padded sub-byte global address must be 32-byte aligned";
+      const bool sm103_b6_store = !is_load &&
+                                  f.tensorDataType == TMA_DTYPE_B6X16 &&
+                                  (compute_capability == 103 ||
+                                   compute_capability == 107);
+      const uint32_t lane_gran = sm103_b6_store ? 64u : 128u;
+      const uint64_t addr_align = sm103_b6_store ? 16ull : 32ull;
+      if (sm103_b6_store ? (inner_lanes != 64 && inner_lanes != 128)
+                         : (inner_lanes != 128))
+        return sm103_b6_store
+                   ? ".b6p2x16 store inner dimension on sm_103a must be 64 or "
+                     "128 lanes (48B or 96B)"
+                   : "padded sub-byte inner dimension must be exactly 128 lanes";
+      if (f.globalDim[0] % lane_gran != 0)
+        return "padded sub-byte global dimension 0 is not aligned to required "
+               "lane granularity";
+      if (coords[0] % static_cast<int32_t>(lane_gran) != 0)
+        return "padded sub-byte first coordinate is not aligned to required "
+               "lane granularity";
+      if (f.globalAddress % addr_align != 0)
+        return "padded sub-byte global address is not properly aligned";
       for (uint32_t d = 0; d + 1 < dims; ++d)
-        if (f.globalStrides[d] % 32 != 0)
-          return "padded sub-byte global strides must be 32-byte aligned";
-      if (f.swizzle != TMA_SWIZZLE_NONE &&
-          f.swizzle != TMA_SWIZZLE_128B &&
-          f.swizzle != TMA_SWIZZLE_128B_ATOM_32B &&
-          f.swizzle != TMA_SWIZZLE_128B_ATOM_64B)
+        if (f.globalStrides[d] % addr_align != 0)
+          return "padded sub-byte global strides are not properly aligned";
+      const bool swizzle_ok =
+          f.swizzle == TMA_SWIZZLE_NONE ||
+          f.swizzle == TMA_SWIZZLE_128B ||
+          f.swizzle == TMA_SWIZZLE_128B_ATOM_32B ||
+          f.swizzle == TMA_SWIZZLE_128B_ATOM_64B ||
+          (sm103_b6_store && f.swizzle == TMA_SWIZZLE_64B);
+      if (!swizzle_ok)
         return "padded sub-byte types support only no swizzle or "
-               "128-byte swizzle without 8-byte flip";
+               "128-byte swizzle without 8-byte flip (plus 64B for sm_103a "
+               ".b6p2x16 stores)";
     }
   } else if (f.interleave == TMA_INTERLEAVE_NONE && row_bytes % 16 != 0) {
     return "box inner dimension is not a multiple of 16 bytes";

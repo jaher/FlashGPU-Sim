@@ -1353,6 +1353,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
       } else {
         tcgen05_shared_descriptor_t a_desc =
             tcgen05_decode_shared_descriptor(a_desc_value);
+        if (a_desc.leading_dimension_absolute &&
+            compute_capability != 103 && compute_capability != 107)
+          tcgen05_fail("tcgen05 shared descriptor absolute leading-dimension "
+                       "mode (bit 52) requires sm_103a/sm_107a (fail-closed)");
         a_packed = desc.transpose_a
                        ? tcgen05_read_shared_narrow_mn_major(
                              a_desc, kind, desc.a_type, a_tile_rows,
@@ -1430,6 +1434,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     std::vector<uint32_t> b_phys(static_cast<size_t>(desc.k) * n_phys, 0);
     tcgen05_shared_descriptor_t b_desc =
         tcgen05_decode_shared_descriptor(b_desc_value);
+    if (b_desc.leading_dimension_absolute &&
+        compute_capability != 103 && compute_capability != 107)
+      tcgen05_fail("tcgen05 shared descriptor absolute leading-dimension "
+                   "mode (bit 52) requires sm_103a/sm_107a (fail-closed)");
     for (uint32_t cta = 0; cta < cta_group; ++cta) {
       const cta_half_t &half = halves[cta];
       std::vector<uint32_t> b_half(static_cast<size_t>(desc.k) * n_per_cta, 0);

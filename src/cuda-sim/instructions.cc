@@ -2610,6 +2610,15 @@ void tcgen05_fence_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void cp_async_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // PTX ISA: cp.async requires sm_80 or higher (not sm_75).
+  const unsigned ptx_target = thread->get_ptx_version().target();
+  if (ptx_target < 80) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** cp.async requires sm_80 or higher "
+            "(target sm_%u, fail-closed): %s\n",
+            ptx_target, pI->to_string().c_str());
+    abort();
+  }
   const int opcode = pI->get_opcode();
   if (opcode == CP_ASYNC_MBARRIER_ARRIVE_OP) {
     assert(pI->get_num_operands() == 1);
@@ -5366,6 +5375,24 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
   else if (vector_spec == V3_TYPE) nbytes *= 3;
   else if (vector_spec == V4_TYPE) nbytes *= 4;
   else if (vector_spec == V8_TYPE) nbytes *= 8;
+  // PTX ISA 8.8 256-bit ld (.v8.32b / .v4.64b): sm_100+ and global space only.
+  if (nbytes == 32) {
+    const unsigned ptx_target = thread->get_ptx_version().target();
+    if (ptx_target < 100) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** 256-bit ld requires sm_100 or higher "
+              "(target sm_%u, fail-closed): %s\n",
+              ptx_target, pI->to_string().c_str());
+      abort();
+    }
+    if (space != global_space) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** 256-bit ld is only legal on global "
+              "state space (fail-closed): %s\n",
+              pI->to_string().c_str());
+      abort();
+    }
+  }
   if (dsm_note_fabric(thread, pI, flash_gpgpu_sim::dsm_op_kind::load, nullptr,
                       nbytes)) {
     thread->m_last_effective_address = addr;
@@ -9308,10 +9335,28 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     if (vector_spec == V4_TYPE) vector_width = 4;
     if (vector_spec == V8_TYPE) vector_width = 8;
     assert(vector_width == src1.get_vect_nelem());
+    const size_t element_bytes = size / 8;
+    // PTX ISA 8.8 256-bit st (.v8.32b / .v4.64b): sm_100+ and global space only.
+    if (vector_width * element_bytes == 32) {
+      const unsigned ptx_target = thread->get_ptx_version().target();
+      if (ptx_target < 100) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: ERROR ** 256-bit st requires sm_100 or higher "
+                "(target sm_%u, fail-closed): %s\n",
+                ptx_target, pI->to_string().c_str());
+        abort();
+      }
+      if (space != global_space) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: ERROR ** 256-bit st is only legal on global "
+                "state space (fail-closed): %s\n",
+                pI->to_string().c_str());
+        abort();
+      }
+    }
 
     ptx_reg_t values[8] = {};
     thread->get_vector_operand_values(src1, values, vector_width);
-    const size_t element_bytes = size / 8;
     // Preserve the upstream DSM transaction for valid contiguous shared
     // vectors. Sink operands are a global-memory form in PTX 8.8.
     uint8_t buffer[8 * sizeof(uint64_t)] = {};

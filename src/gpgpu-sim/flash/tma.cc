@@ -2550,9 +2550,13 @@ static void do_tma_transfer(
     ptx_thread_info *thread, const ptx_instruction *pI, bool is_load,
     tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE) {
   using namespace flash_gpgpu_sim;
+  const unsigned cc =
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+          10 +
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
   const std::string error = tma_validate_descriptor(
       tensormap, mode, is_load, reduction_op != tma_reduction_op_t::NONE,
-      coords);
+      coords, cc);
   if (!error.empty()) {
     fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
     pI->print_insn(stderr);
@@ -2829,8 +2833,12 @@ setup_tensor_tma(memory_space *global_mem, uint64_t tensormap_addr,
                      mode == tma_load_mode::kTile);
   parse_tensor_coords(thread, coord_operand, out_coords);
 
+  const unsigned cc =
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+          10 +
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
   const std::string error = tma_validate_descriptor(
-      out_tensormap, mode, is_load, is_reduce, out_coords);
+      out_tensormap, mode, is_load, is_reduce, out_coords, cc);
   if (!error.empty()) {
     fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
     out_tensormap.print();
@@ -2899,9 +2907,13 @@ do_tma_gather_scatter4(const tensormap_descriptor_t &tensormap,
   }
   const uint32_t row_bytes = tensormap.get_tile_size_bytes();
   const int32_t first_row_coords[5] = {coords[0], coords[1], 0, 0, 0};
+  const unsigned cc =
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+          10 +
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
   const std::string error = flash_gpgpu_sim::tma_validate_descriptor(
       tensormap, flash_gpgpu_sim::tma_load_mode::kTile, is_load,
-      reduction_op != tma_reduction_op_t::NONE, first_row_coords);
+      reduction_op != tma_reduction_op_t::NONE, first_row_coords, cc);
   if (!error.empty()) {
     fprintf(stderr, "TMA ERROR: %s\n", error.c_str());
     pI->print_insn(stderr);
