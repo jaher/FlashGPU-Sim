@@ -1701,6 +1701,10 @@ void ptx_instruction::set_opcode_and_latency() {
       if (m_opcode == EX2_OP && gpgpu_ctx->instruction_timing.opcode_latency_ex2)
         latency = gpgpu_ctx->instruction_timing.opcode_latency_ex2;
       initiation_interval = sfu_init;
+      if (m_opcode == EX2_OP &&
+          gpgpu_ctx->instruction_timing.opcode_initiation_ex2)
+        initiation_interval =
+            gpgpu_ctx->instruction_timing.opcode_initiation_ex2;
       op = SFU_OP;
       break;
     case WGMMA_MMA_ASYNC_OP:

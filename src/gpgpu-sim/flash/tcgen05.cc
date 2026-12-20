@@ -1094,11 +1094,17 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   uint32_t scale_vec = 0;
   tcgen05_mma_descriptor_t desc;
   const bool narrow = tcgen05_is_narrow(kind);
+  const unsigned compute_capability =
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+          10 +
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
+  // .kind::i8 is legal only on sm_100a/sm_110a; it was removed on
+  // sm_103a (Blackwell Ultra), where warp-level IMMA remains.
+  if (kind == TCGEN05_MMA_KIND_I8 && compute_capability == 103)
+    tcgen05_fail("tcgen05.mma .kind::i8 is not legal on sm_103a "
+                 "(Blackwell Ultra); use warp-level IMMA "
+                 "(fail-closed)");
   if (block_scaled) {
-    const unsigned compute_capability =
-        static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
-            10 +
-        static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
     desc = tcgen05_decode_block_scaled_mma_descriptor(
         idesc, cta_group, kind, tcgen05_scale_qualifier(pI),
         compute_capability, sparse);
@@ -1650,13 +1656,26 @@ void handle_tcgen05_commit_inst(const ptx_instruction *pI,
 
 void handle_tcgen05_ld_inst(const ptx_instruction *pI,
                             ptx_thread_info *thread) {
-  if (tcgen05_has_option(pI, TCGEN05_LD_RED_OPTION))
-    tcgen05_fail("tcgen05.ld.red is sm_101a/sm_103a only and is not "
-                 "supported on sm_100");
+  // tcgen05.ld.red (PTX 8.8): TMEM load plus per-lane column
+  // reduction into a scalar redval operand:
+  //   tcgen05.ld.red.sync.aligned.shape.num.redOp{.abs}{.NaN}.f32
+  //       r, redval, [taddr]{, immHalfSplitoff};
+  // Legal on sm_103f/sm_103a (and sm_110 family); illegal on
+  // sm_100a/sm_100f, where it fails closed by name.
+  const bool red = tcgen05_has_option(pI, TCGEN05_LD_RED_OPTION);
+  if (red) {
+    const unsigned compute_capability =
+        static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+            10 +
+        static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
+    if (compute_capability < 103)
+      tcgen05_fail("tcgen05.ld.red is sm_103f/sm_103a only and is not "
+                   "legal on sm_100a/sm_100f (fail-closed)");
+  }
   assert(pI->get_num_operands() >= 2);
 
   const operand_info &dst = pI->operand_lookup(0);
-  const operand_info &addr = pI->operand_lookup(1);
+  const operand_info &addr = pI->operand_lookup(red ? 2 : 1);
   // Fatal shape/.num/vector validation (release builds too), then the
   // shape/num decode that drives pack/split addressing below.
   tcgen05_validate_ldst_shape(pI, dst, "ld");
@@ -1671,11 +1690,34 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
   const bool pack = tcgen05_has_option(pI, TCGEN05_PACK_16B_OPTION);
   const bool split =
       shape == flash_gpgpu_sim::tcgen05_ldst_shape_t::k16x32bx2;
-  assert((!split || pI->get_num_operands() == 3) &&
+  if (red) {
+    if (shape != flash_gpgpu_sim::tcgen05_ldst_shape_t::k32x32b && !split)
+      tcgen05_fail("tcgen05.ld.red shape must be .32x32b or .16x32bx2 "
+                   "(fail-closed)");
+    if (num < 2)
+      tcgen05_fail("tcgen05.ld.red requires .x2 or more (fail-closed)");
+    if (pack)
+      tcgen05_fail("tcgen05.ld.red has no .pack::16b form (fail-closed)");
+    const bool is_min = tcgen05_has_option(pI, ATOMIC_MIN);
+    const bool is_max = tcgen05_has_option(pI, ATOMIC_MAX);
+    if (is_min == is_max)
+      tcgen05_fail("tcgen05.ld.red needs exactly one .min/.max "
+                   "(fail-closed)");
+    const int type = pI->get_type();
+    if (type != F32_TYPE && type != U32_TYPE && type != S32_TYPE)
+      tcgen05_fail("tcgen05.ld.red type must be .f32/.u32/.s32 "
+                   "(fail-closed)");
+    if (type != F32_TYPE &&
+        (tcgen05_has_option(pI, ABS_OPTION) ||
+         tcgen05_has_option(pI, NAN_OPTION)))
+      tcgen05_fail("tcgen05.ld.red .abs/.NaN are .f32 only "
+                   "(fail-closed)");
+  }
+  assert((!split || pI->get_num_operands() == (red ? 4u : 3u)) &&
          ".16x32bx2 requires immHalfSplitoff");
   const uint32_t split_off =
       split ? static_cast<uint32_t>(
-                  pI->operand_lookup(2).get_literal_value().u64)
+                  pI->operand_lookup(red ? 3 : 2).get_literal_value().u64)
             : 0;
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
@@ -1716,6 +1758,65 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
     }
   }
   tcgen05_write_vector_words(dst, thread, values);
+  if (red) {
+    // Reduce across the loaded columns within this lane. .abs
+    // applies to the reduction inputs only; the vector result
+    // above is unmodified. Without .NaN, NaN inputs are ignored
+    // (all-NaN stays NaN); with .NaN any NaN gives canonical NaN.
+    // -0.0 < +0.0.
+    const bool is_min = tcgen05_has_option(pI, ATOMIC_MIN);
+    uint32_t redval = 0;
+    if (pI->get_type() == F32_TYPE) {
+      const bool abs = tcgen05_has_option(pI, ABS_OPTION);
+      bool any_nan = false;
+      bool have = false;
+      float acc = 0.0f;
+      for (uint32_t word : values) {
+        float v;
+        memcpy(&v, &word, sizeof(v));
+        if (abs) v = fabsf(v);
+        if (v != v) {
+          any_nan = true;
+          continue;
+        }
+        if (!have) {
+          acc = v;
+          have = true;
+        } else if (v == acc) {
+          if (is_min) {
+            if (signbit(v) || signbit(acc)) acc = -0.0f;
+          } else {
+            if (!signbit(v) || !signbit(acc)) acc = 0.0f;
+          }
+        } else {
+          acc = is_min ? (v < acc ? v : acc) : (v > acc ? v : acc);
+        }
+      }
+      if (!have || (any_nan && tcgen05_has_option(pI, NAN_OPTION)))
+        redval = 0x7fc00000u;
+      else
+        memcpy(&redval, &acc, sizeof(redval));
+    } else if (pI->get_type() == U32_TYPE) {
+      redval = values[0];
+      for (uint32_t word : values)
+        redval = is_min ? (word < redval ? word : redval)
+                        : (word > redval ? word : redval);
+    } else {
+      int32_t acc = static_cast<int32_t>(values[0]);
+      for (uint32_t word : values) {
+        const int32_t v = static_cast<int32_t>(word);
+        acc = is_min ? (v < acc ? v : acc) : (v > acc ? v : acc);
+      }
+      redval = static_cast<uint32_t>(acc);
+    }
+    const operand_info &red_dst = pI->operand_lookup(1);
+    const symbol *sym = red_dst.get_symbol();
+    if (sym && strcmp(sym->name().c_str(), "_") != 0) {
+      ptx_reg_t value;
+      value.u32 = redval;
+      thread->set_reg(sym, value);
+    }
+  }
 }
 
 void handle_tcgen05_st_inst(const ptx_instruction *pI,

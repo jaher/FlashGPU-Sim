@@ -6409,9 +6409,25 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
   const unsigned num_operands = pI->get_num_operands();
   assert(num_operands == 3 || num_operands == 4);
   minmax_modifiers mods = get_minmax_modifiers(pI);
-  // .xorsign is defined only for the two-input form; with a third input
-  // the PTX semantics ignore it.
-  if (num_operands == 4) mods.xorsign = false;
+  // Three-input min/max is .f32 only (PTX 8.8, sm_100+); integer,
+  // half, packed and f64 forms are two-input only, and .xorsign
+  // cannot be specified for the three-input operation. Previously
+  // integer forms silently dropped the third input and the other
+  // float forms executed a form PTX does not define.
+  if (num_operands == 4 && i_type != F32_TYPE) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** three-input %s is .f32 only "
+            "(fail-closed): %s\n",
+            maximum ? "max" : "min", pI->to_string().c_str());
+    abort();
+  }
+  if (num_operands == 4 && mods.xorsign) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** three-input %s.xorsign.f32 is "
+            "illegal (fail-closed): %s\n",
+            maximum ? "max" : "min", pI->to_string().c_str());
+    abort();
+  }
 
   ptx_reg_t a = thread->get_operand_value(pI->src1(), dst, i_type, thread, 1);
   ptx_reg_t b = thread->get_operand_value(pI->src2(), dst, i_type, thread, 1);
