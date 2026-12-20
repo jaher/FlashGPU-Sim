@@ -2030,6 +2030,7 @@ ptx_instruction::ptx_instruction(
       case TENSORMAP_OPTION:
       case READ_OPTION:
       case BULK_GROUP_OPTION:
+      case REDUCE_OPTION:
       case CLUSTER_OPTION:
       case SHARED_CTA_OPTION:
       case SHARED_CLUSTER_OPTION:
@@ -2234,7 +2235,8 @@ ptx_instruction::ptx_instruction(
    * reduction type such as .f32, so preserve it when present.
    */
   if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP || opcode == FABRIC_OP ||
-      opcode == MULTIMEM_CP_OP) {
+      opcode == MULTIMEM_CP_OP ||
+      (opcode == ST_OP && m_scalar_type.empty())) {  // st.bulk has no type
     if (m_scalar_type.empty()) {
       m_scalar_type.push_back(B64_TYPE);
     }
