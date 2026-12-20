@@ -21,8 +21,13 @@ typedef struct CUarrayMapInfo_st CUarrayMapInfo;
 typedef struct CUmemDecompressParams_st CUmemDecompressParams;
 typedef struct cudaMemcpyAttributes CUmemcpyAttributes;
 typedef struct cudaMemcpy3DBatchOp CUDA_MEMCPY3D_BATCH_OP;
-typedef enum cudaAtomicOperation CUatomicOperation;
 #endif
+#if !defined(CUDART_VERSION) || (CUDART_VERSION < 13000)
+// cudaAtomicOperation arrived with the CUDA 13 runtime header; the
+// entry points taking it only read the values as integers.
+enum cudaAtomicOperation : int;
+#endif
+typedef enum cudaAtomicOperation CUatomicOperation;
 #if !defined(CUDA_VERSION) || (CUDA_VERSION < 11040)
 typedef enum CUexecAffinityType_enum {
   CU_EXEC_AFFINITY_TYPE_SM_COUNT = 0,
