@@ -1795,6 +1795,32 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
         entry_for_cluster && entry_for_cluster->nonportable_cluster_size_allowed()
             ? 16 : 8;
     const unsigned limit = std::min(n_cores, architecture_limit);
+    if (config.has_preferred_cluster_dim()) {
+      dim3 pref = config.preferred_cluster_dim();
+      auto multiple = [](unsigned p, unsigned r) {
+        return p > 0 && r > 0 && (p % r) == 0;
+      };
+      if (!multiple(pref.x, cluster_dim.x) ||
+          !multiple(pref.y, cluster_dim.y) ||
+          !multiple(pref.z, cluster_dim.z) || (gd.x % pref.x) != 0 ||
+          (gd.y % pref.y) != 0 || (gd.z % pref.z) != 0) {
+        printf(
+            "GPGPU-Sim PTX: ERROR ** preferred clusterDim=(%u,%u,%u) must "
+            "be a positive multiple of clusterDim=(%u,%u,%u) dividing "
+            "gridDim=(%u,%u,%u)\n",
+            pref.x, pref.y, pref.z, cluster_dim.x, cluster_dim.y,
+            cluster_dim.z, gd.x, gd.y, gd.z);
+        ctx->api->g_cuda_launch_stack.pop_back();
+        return g_last_cudaError = cudaErrorInvalidClusterSize;
+      }
+      // Best effort: use preferred when it fits this device/architecture,
+      // otherwise fall back to the regular cluster dimension.
+      const unsigned long long pref_prod =
+          (unsigned long long)pref.x * pref.y * pref.z;
+      if (pref.x <= limit && pref.y <= limit && pref.z <= limit &&
+          pref_prod <= limit)
+        cluster_dim = pref;
+    }
     // Bound each dimension before multiplying: three unsigned dimensions
     // can otherwise wrap to a small value and bypass the cluster limit.
     if (cluster_dim.x > limit || cluster_dim.y > limit ||
@@ -1831,6 +1857,7 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
       node->shared_mem = (unsigned)config.shared_mem();
       node->has_cluster = cluster_launch;
       node->cluster_dim = cluster_dim;
+      node->cluster_sched_policy = config.cluster_sched_policy();
       // kernel_config::set_arg push_fronts, so get_args() is in reverse
       // parameter order; store node args in parameter order (matching
       // explicit kernel nodes), or replay's cudaSetupArgument sequence
@@ -1877,6 +1904,12 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
     g_pending_coop_barrier = 0;
   }
 
+  grid->set_cluster_sched_policy(
+      config.cluster_sched_policy() >= 0
+          ? config.cluster_sched_policy()
+          : (entry_for_cluster
+                 ? entry_for_cluster->get_cluster_sched_policy()
+                 : 0));
   if (cluster_launch) {
     grid->set_cluster_launch(cluster_dim);
     printf(
@@ -7694,6 +7727,8 @@ cudaError_t CUDARTAPI cudaFuncSetAttribute(const void *func,
       entry->set_nonportable_cluster_size_allowed(value != 0);
       break;
     case cudaFuncAttributeClusterSchedulingPolicyPreference:
+      if (value < 0 || value > 2)
+        return g_last_cudaError = cudaErrorInvalidValue;
       entry->set_cluster_sched_policy(value);
       break;
 #endif
@@ -11196,8 +11231,15 @@ CUresult CUDAAPI cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
       *pi = -1;  // CU_SHAREDMEM_CARVEOUT_DEFAULT
       break;
     case 10:  // CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET
-    case 14:  // CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED
-      *pi = 0; break;
+    case 14: {  // CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED
+      CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+      function_info *entry = context->get_kernel((const char *)hfunc);
+      *pi = entry && ((int)attrib == 10
+                          ? entry->cluster_dim_must_be_set()
+                          : entry->nonportable_cluster_size_allowed())
+                ? 1 : 0;
+      break;
+    }
     case 11:  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH
     case 12:  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT
     case 13: {  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH
@@ -11215,8 +11257,12 @@ CUresult CUDAAPI cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
       *pi = v;
       break;
     }
-    case 15:  // CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
-      *pi = 0; break;
+    case 15: {  // CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
+      CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+      function_info *entry = context->get_kernel((const char *)hfunc);
+      *pi = entry ? entry->get_cluster_sched_policy() : 0;
+      break;
+    }
     default:
       return CUDA_ERROR_INVALID_VALUE;
   }
@@ -11324,6 +11370,30 @@ CUresult CUDAAPI cuFuncSetAttribute(CUfunction hfunc,
     printf("GPGPU-Sim PTX: cuFuncSetAttribute "
            "PREFERRED_SHARED_MEMORY_CARVEOUT for '%s' = %d\n",
            entry->get_name().c_str(), value);
+    return CUDA_SUCCESS;
+  }
+
+  if ((int)attrib == 15) {  // CLUSTER_SCHEDULING_POLICY_PREFERENCE
+    if (value < 0 || value > 2) return CUDA_ERROR_INVALID_VALUE;
+    entry->set_cluster_sched_policy(value);
+    return CUDA_SUCCESS;
+  }
+  if ((int)attrib == 10 || (int)attrib == 14 ||
+      ((int)attrib >= 11 && (int)attrib <= 13)) {
+    if ((int)attrib == 10) entry->set_cluster_dim_must_be_set(value != 0);
+    else if ((int)attrib == 14)
+      entry->set_nonportable_cluster_size_allowed(value != 0);
+    else {
+      if (value < 0) return CUDA_ERROR_INVALID_VALUE;
+      dim3 d = entry->get_req_cluster_dim();
+      if (d.x == 0) d.x = 1;
+      if (d.y == 0) d.y = 1;
+      if (d.z == 0) d.z = 1;
+      if ((int)attrib == 11) d.x = (unsigned)value;
+      if ((int)attrib == 12) d.y = (unsigned)value;
+      if ((int)attrib == 13) d.z = (unsigned)value;
+      entry->set_req_cluster_dim(d.x, d.y, d.z);
+    }
     return CUDA_SUCCESS;
   }
 
@@ -13347,6 +13417,9 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
   // Parse launch attributes for cluster dimension (and ignore others with log).
   bool have_cluster_attr = false;
   dim3 cluster_dim(0, 0, 0);
+  bool have_preferred_attr = false;
+  dim3 preferred_dim(0, 0, 0);
+  int launch_sched_policy = -1;
   for (unsigned i = 0; i < config->numAttrs; i++) {
     const cudaLaunchAttribute &attr = config->attrs[i];
     switch (attr.id) {
@@ -13358,14 +13431,16 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
         cluster_dim.z = attr.val.clusterDim.z;
         break;
       case cudaLaunchAttributeClusterSchedulingPolicyPreference:
-        // Stored on function for issuer; no full spread model yet.
-        entry->set_cluster_sched_policy(
-            (int)attr.val.clusterSchedulingPolicyPreference);
+        launch_sched_policy =
+            (int)attr.val.clusterSchedulingPolicyPreference;
+        if (launch_sched_policy < 0 || launch_sched_policy > 2)
+          return g_last_cudaError = cudaErrorInvalidValue;
         break;
       case cudaLaunchAttributePreferredClusterDimension:
-        printf(
-            "GPGPU-Sim PTX: WARNING cudaLaunchKernelExC: "
-            "PreferredClusterDimension not fully modeled; ignoring\n");
+        have_preferred_attr = true;
+        preferred_dim.x = attr.val.preferredClusterDim.x;
+        preferred_dim.y = attr.val.preferredClusterDim.y;
+        preferred_dim.z = attr.val.preferredClusterDim.z;
         break;
 #endif
       case cudaLaunchAttributeCooperative:
@@ -13394,6 +13469,9 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
   if (have_cluster_attr) {
     kcfg.set_cluster_dim(cluster_dim);
   }
+  if (have_preferred_attr) kcfg.set_preferred_cluster_dim(preferred_dim);
+  if (launch_sched_policy >= 0)
+    kcfg.set_cluster_sched_policy(launch_sched_policy);
   ctx->api->g_cuda_launch_stack.push_back(kcfg);
 
   for (unsigned i = 0; i < entry->num_args(); i++) {
