@@ -369,7 +369,17 @@ void ptxinfo_data::ptxinfo_addinfo() {
   clear_ptxinfo();
 }
 
+extern "C" void flash_logs_append(int level, const char *message);
+
 void cuda_not_implemented(const char *func, unsigned line) {
+  {
+    char log_message[512];
+    snprintf(log_message, sizeof(log_message),
+             "CUDA API function \"%s()\" has not been implemented yet "
+             "[%s around line %u]",
+             func, __FILE__, line);
+    flash_logs_append(0, log_message);
+  }
   fflush(stdout);
   fflush(stderr);
   printf(
@@ -14645,3 +14655,4 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 #include "cuda_memory_batch_remainder.inc"
 #include "cuda_graph_stream_graphics_remainder.inc"
 #include "cuda_coop_multidevice.inc"
+#include "cuda_logs.inc"
