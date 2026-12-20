@@ -1115,6 +1115,11 @@ build_sass_ptxline_guide(const std::string &function_name,
             });
 
   if (guide.items.empty()) {
+    // A function with no rule-covered PTX opcode has nothing for the guide
+    // to anchor; conservative plain reorder applies regardless of the
+    // zero-candidate policy, which governs covered PTX whose anchors all
+    // failed to produce a primary candidate.
+    if (ruled_ptx_by_line.empty()) return guide;
     const std::map<std::string, std::string>::const_iterator policy =
         rules.policy.find("zero_primary_candidate");
     if (policy != rules.policy.end() && policy->second == "plain")
