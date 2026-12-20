@@ -87,7 +87,8 @@ CUresult CUDAAPI cuArrayGetSparseProperties(
 CUresult CUDAAPI cuArrayGetPlane(CUarray *pPlaneArray, CUarray hArray,
                                  unsigned int planeIdx) {
   struct cudaArray *plane = NULL;
-  if (!flash_array_plane(&plane, (struct cudaArray *)hArray, planeIdx)) {
+  if (pPlaneArray == NULL ||
+      !flash_array_plane(&plane, (struct cudaArray *)hArray, planeIdx)) {
     return CUDA_ERROR_INVALID_VALUE;
   }
   *pPlaneArray = (CUarray)plane;
