@@ -75,7 +75,7 @@ $(CONFIG_STAMP): $(CONFIG_INPUTS) $(TRACE_DIR)Makefile | $(BIN_DIR)
 
 # Decompress trace data
 $(DATA_STAMP): $(DATA_ARCHIVE) | $(DATA_DIR)
-	tar -xzf $(DATA_ARCHIVE) -C $(DATA_DIR)
+	tar --no-same-owner -xzf $(DATA_ARCHIVE) -C $(DATA_DIR)
 	touch $@
 
 # Run all tests
