@@ -595,9 +595,9 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.clamp	TC; return CLAMP_OPTION;
 \.wrap	TC; return WRAP_OPTION;
-\.po\tTC; return PO_OPTION;
-\.shr7\tTC; return SHR7_OPTION;
-\.shr15\tTC; return SHR15_OPTION;
+\.po	TC; return PO_OPTION;
+\.shr7	TC; return SHR7_OPTION;
+\.shr15	TC; return SHR15_OPTION;
 
 \.approx TC; return APPROX_OPTION;
 \.full  TC; return FULL_OPTION;
