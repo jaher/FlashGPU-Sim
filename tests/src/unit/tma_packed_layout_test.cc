@@ -145,7 +145,7 @@ TEST(TmaValidationTest, SubbyteMatrix) {
             std::string::npos);
   tm.fields.boxDim[0] = 128;
   EXPECT_NE(validate(tm, tma_load_mode::kTile, true, false, 64)
-                .find("multiple of 128"),
+                .find("lane granularity"),
             std::string::npos);
   tm.fields.swizzle = TMA_SWIZZLE_96B;
   EXPECT_NE(validate(tm, tma_load_mode::kTile).find("96-byte"),

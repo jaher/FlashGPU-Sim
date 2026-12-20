@@ -178,8 +178,12 @@ TEST(TmaDescriptorValidationTest, IllegalDescriptors) {
   tm = make_desc();
   tm.fields.interleave = 3;
   expect_bad(tm);
+  // oobFill bit 1 is alloc_class_large, not part of the fill mode.
   tm = make_desc();
   tm.fields.oobFill = 2;
+  EXPECT_EQ(tm.validate(), nullptr);
+  tm = make_desc();
+  tm.fields.oobFill = 4; // reserved bit
   expect_bad(tm);
   tm = make_desc();
   tm.fields.boxDim[0] = 0;
