@@ -14416,3 +14416,4 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 
 }  // extern "C"
 #include "cuda_device_exec_remainder.inc"
+#include "cuda_memory_batch_remainder.inc"

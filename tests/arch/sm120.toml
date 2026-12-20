@@ -11,6 +11,7 @@ sources = [
   "host_checks/vm_multicast_external_greenctx_test.cc",
   "integration/vm_multicast_kernel_test.cu",
   "host_checks/cuda_device_exec_remainder_test.cc",
+  "host_checks/cuda_memory_batch_remainder_test.cc",
   "core/sass_frontend_lifecycle_test.cc",
   "core/predicated_atomic_test.cc",
   "core/kernel_stream_id_test.cc",
