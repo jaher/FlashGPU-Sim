@@ -160,5 +160,10 @@ fail-closed with a named message rather than approximated):
   segment-locally and the narrow/block-scaled sparse metadata
   chunks 8-15 in the next TMEM column; neither mapping is
   PTX-figure-verified.
-- `.kind::ti16` and `tcgen05.ld.red` (sm_107-family / sm_101a+sm_103a
-  only, not sm_100).
+- `.kind::ti16` (sm_107-family only).
+
+`tcgen05.ld.red` (PTX 8.8, sm_103f/sm_103a) executes: `.32x32b` /
+`.16x32bx2` shapes, `.x2` or more, `.min`/`.max` over `.f32`
+(optional `.abs`/`.NaN`, signed-zero ordered) / `.u32` / `.s32`,
+reducing across the loaded columns of each lane into the scalar
+`redval` operand. On sm_100a/sm_100f it fails closed by name.
