@@ -423,6 +423,23 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // resets any 128-byte atomicity sub-mode to 16-byte atomicity.
       if (value > TMA_SWIZZLE_96B)
         reject_replace("swizzle_mode", value);
+      // 96B swizzle (value 4) is sm_103a/sm_107a only (PTX 8.8);
+      // on sm_100a/sm_103f it fails closed instead of being stored.
+      if (value == TMA_SWIZZLE_96B) {
+        const unsigned cc =
+            static_cast<unsigned>(
+                thread->get_gpu()->compute_capability_major()) *
+                10 +
+            static_cast<unsigned>(
+                thread->get_gpu()->compute_capability_minor());
+        if (cc != 103 && cc != 107) {
+          printf("GPGPU-Sim ERROR: tensormap.replace.tile.swizzle_mode "
+                 "96B requires sm_103a (fail-closed on CC %u)\n",
+                 cc);
+          pI->print_insn();
+          abort();
+        }
+      }
       desc.fields.swizzle = value;
       GPPRINTF_INST_EXEC(TMA,
                          "tensormap.replace.tile.swizzle_mode [0x%x] = %u\n",
