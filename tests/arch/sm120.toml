@@ -13,6 +13,7 @@ sources = [
   "host_checks/cuda_device_exec_remainder_test.cc",
   "host_checks/cuda_memory_batch_remainder_test.cc",
   "host_checks/cuda_graph_stream_graphics_remainder_test.cc",
+  "host_checks/cuda_peer_memset2d_test.cc",
   "core/sass_frontend_lifecycle_test.cc",
   "core/predicated_atomic_test.cc",
   "core/kernel_stream_id_test.cc",
