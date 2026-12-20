@@ -760,7 +760,6 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.L1 TC; return L1_OPTION;
 \.L2::256B TC; return L2_OPTION;
 \.L2::128B TC; return L2_OPTION;
-\.L2::evict_normal TC; return EVICT_NORMAL_OPTION;
 \.L2::cache_hint TC; return L2_CACHE_HINT_OPTION;
 \.L2 TC; return L2_OPTION;
 \.aligned TC; return ALIGNED_OPTION;

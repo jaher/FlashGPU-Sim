@@ -361,7 +361,6 @@ class ptx_recognizer;
 %token	EVICT_OPTION;
 %token	ALIAS_OPTION;
 %token	L1_OPTION;
-%token	EVICT_NORMAL_OPTION;
 %token	ALIGNED_OPTION;
 %token	B1024_TYPE;
 %token	GENERIC_OPTION;

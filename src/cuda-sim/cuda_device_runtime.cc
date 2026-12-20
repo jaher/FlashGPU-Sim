@@ -413,6 +413,8 @@ void cuda_device_runtime::gpgpusim_cuda_graphSetConditional(
     fflush(stdout);
     abort();
   }
+}
+
 // Device-runtime remainder: cooperative-groups intrinsics
 // (cudaCGGetIntrinsicHandle/cudaCGGetSize/cudaCGGetRank/
 // cudaCGSynchronize/cudaCGSynchronizeGrid), device-side graph
