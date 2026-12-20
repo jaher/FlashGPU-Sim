@@ -20,6 +20,7 @@ sources = [
   "host_checks/cuda_error_logs_test.cc",
   "host_checks/cu_coredump_attrs_test.cc",
   "host_checks/cuda_array_sparse_test.cc",
+  "host_checks/cuda_external_memory_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/ptx_red_test.cu",
