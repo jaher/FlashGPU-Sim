@@ -144,6 +144,7 @@
 #include "builtin_types.h"
 #include "driver_types.h"
 #include "cuda_api.h"
+#include "cuda_driver_compat.h"
 #if defined(__has_include)
 #if __has_include("cudaProfiler.h")
 #include "cudaProfiler.h"
@@ -9190,7 +9191,9 @@ CUresult CUDAAPI cuDeviceGetProperties(CUdevprop *prop, CUdevice dev) {
   prop->SIMDWidth = p->warpSize;
   prop->memPitch = (int)p->memPitch;
   prop->regsPerBlock = p->regsPerBlock;
+#if (CUDART_VERSION < 13000)
   prop->clockRate = p->clockRate;
+#endif
   prop->textureAlign = (int)p->textureAlignment;
   return CUDA_SUCCESS;
 }
@@ -13368,6 +13371,7 @@ extern "C" CUresult CUDAAPI cuLaunchCooperativeKernel(
     unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
     unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
     void **kernelParams) {
+  if (f == NULL) return CUDA_ERROR_INVALID_HANDLE;
   return cuLaunchKernelInternal(f, gridDimX, gridDimY, gridDimZ, blockDimX,
                                 blockDimY, blockDimZ, sharedMemBytes, hStream,
                                 kernelParams, nullptr);
@@ -13375,8 +13379,19 @@ extern "C" CUresult CUDAAPI cuLaunchCooperativeKernel(
 extern "C" CUresult CUDAAPI cuLaunchCooperativeKernelMultiDevice(
     CUDA_LAUNCH_PARAMS *launchParamsList, unsigned int numDevices,
     unsigned int flags) {
-  (void)launchParamsList; (void)numDevices; (void)flags;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  // Single simulated device: a one-element list launches exactly like
+  // cuLaunchCooperativeKernel; several devices fail closed rather
+  // than launching on one and silently dropping the rest.
+  if (launchParamsList == NULL || numDevices == 0 || flags != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (numDevices != 1) return CUDA_ERROR_NOT_SUPPORTED;
+  const CUDA_LAUNCH_PARAMS &params = launchParamsList[0];
+  if (params.function == NULL) return CUDA_ERROR_INVALID_HANDLE;
+  return cuLaunchKernelInternal(params.function, params.gridDimX,
+                                params.gridDimY, params.gridDimZ,
+                                params.blockDimX, params.blockDimY,
+                                params.blockDimZ, params.sharedMemBytes,
+                                params.hStream, params.kernelParams, nullptr);
 }
 extern "C" CUresult CUDAAPI cuLaunchHostFunc(CUstream hStream, CUhostFn fn,
                                              void *userData) {
@@ -14654,7 +14669,6 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 #include "cuda_device_exec_remainder.inc"
 #include "cuda_memory_batch_remainder.inc"
 #include "cuda_graph_stream_graphics_remainder.inc"
-#include "cuda_coop_multidevice.inc"
 #include "cuda_logs.inc"
 #include "cu_coredump.inc"
 #include "cuda_array_sparse.inc"

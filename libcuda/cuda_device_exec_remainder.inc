@@ -288,7 +288,8 @@ __host__ cudaError_t CUDARTAPI cudaOccupancyMaxActiveBlocksPerMultiprocessor(
   if (numBlocks == NULL || func == NULL || blockSize <= 0)
     return g_last_cudaError = cudaErrorInvalidValue;
   return cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-      numBlocks, func, blockSize, dynamicSMemSize, cudaOccupancyDefault);
+      numBlocks, (const char *)func, blockSize, dynamicSMemSize,
+      cudaOccupancyDefault);
 }
 
 __host__ cudaError_t CUDARTAPI cudaOccupancyAvailableDynamicSMemPerBlock(

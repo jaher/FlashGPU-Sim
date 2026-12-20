@@ -1231,7 +1231,8 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo(
     unsigned long long *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out,
     const cudaGraphEdgeData **edgeData_out, size_t *numDependencies_out) {
-  return cudaStreamGetCaptureInfo_v3(stream, captureStatus_out, id_out,
+  return cudaStreamGetCaptureInfo_v3(stream, captureStatus_out,
+                                     (cuuint64_t *)id_out,
                                      graph_out, dependencies_out,
                                      edgeData_out, numDependencies_out);
 }
@@ -1875,9 +1876,9 @@ static cudaError_t resolve_symbol_node(const void *symbol, size_t count,
   if (!symbol) return cudaErrorInvalidSymbol;
   void *base = nullptr;
   size_t symbol_size = 0;
-  cudaError_t error = cudaGetSymbolAddress(&base, symbol);
+  cudaError_t error = cudaGetSymbolAddress(&base, (const char *)symbol);
   if (error != cudaSuccess) return error;
-  error = cudaGetSymbolSize(&symbol_size, symbol);
+  error = cudaGetSymbolSize(&symbol_size, (const char *)symbol);
   if (error != cudaSuccess) return error;
   if (offset > symbol_size || count > symbol_size - offset)
     return cudaErrorInvalidValue;
