@@ -379,3 +379,30 @@ TEST(TmaSubbytePlanTest, PaddedSegmentsAccountPadding) {
   for (int i = 8; i < 16; ++i)
     EXPECT_FALSE(plan.segments[i].valid);
 }
+
+TEST(TmaSubbytePlanTest, Sm103aB6p2x16StoreRelaxations) {
+  auto tm = make_desc(2, TMA_DTYPE_B6X16);
+  tm.fields.globalAddress = 0x10010;  // 16B aligned (not 32B)
+  tm.fields.globalDim[0] = 64;        // 64 lanes = 48B
+  tm.fields.globalDim[1] = 4;
+  tm.fields.boxDim[0] = 64;
+  tm.fields.boxDim[1] = 2;
+  tm.fields.globalStrides[0] = 48;    // 16B aligned
+  tm.fields.swizzle = TMA_SWIZZLE_64B;
+  const int32_t coords[5] = {0, 0, 0, 0, 0};
+  // Legal on sm_103a for store direction (.global.shared::cta).
+  EXPECT_EQ(tma_validate_descriptor(tm, tma_load_mode::kTile,
+                                    /*is_load=*/false, /*is_reduce=*/false,
+                                    coords, 103),
+            "");
+  // Rejected on sm_100a (strict 128 lanes / 32B align / no 64B swizzle) and
+  // rejected for load direction even on sm_103a.
+  EXPECT_NE(tma_validate_descriptor(tm, tma_load_mode::kTile,
+                                    /*is_load=*/false, /*is_reduce=*/false,
+                                    coords, 100),
+            "");
+  EXPECT_NE(tma_validate_descriptor(tm, tma_load_mode::kTile,
+                                    /*is_load=*/true, /*is_reduce=*/false,
+                                    coords, 103),
+            "");
+}

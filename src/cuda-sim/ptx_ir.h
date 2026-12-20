@@ -540,6 +540,30 @@ class operand_info {
     m_is_return_var = false;
     m_immediate_address = false;
   }
+  operand_info(const symbol *addr1, const symbol *addr2, const symbol *addr3,
+               gpgpu_context *ctx) {
+    init(ctx);
+    m_is_non_arch_reg = false;
+    m_addr_space = undefined_space;
+    m_operand_lohi = 0;
+    m_double_operand_type = 0;
+    m_operand_neg = false;
+    m_const_mem_offset = 0;
+    m_uid = get_uid();
+    m_valid = true;
+    m_type = memory_t;
+    m_value.m_vector_symbolic = new const symbol *[8];
+    m_value.m_vector_symbolic[0] = addr1;
+    m_value.m_vector_symbolic[1] = addr2;
+    m_value.m_vector_symbolic[2] = addr3;
+    for (int i = 3; i < 8; i++) m_value.m_vector_symbolic[i] = NULL;
+    m_addr_offset = 0;
+    m_vector = false;
+    m_vector_nelem = 3;
+    m_neg_pred = false;
+    m_is_return_var = false;
+    m_immediate_address = false;
+  }
   operand_info(int builtin_id, int dim_mod, gpgpu_context *ctx) {
     init(ctx);
     m_is_non_arch_reg = false;

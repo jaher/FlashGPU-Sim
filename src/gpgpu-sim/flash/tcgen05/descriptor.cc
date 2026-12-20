@@ -410,10 +410,16 @@ uint32_t tcgen05_narrow_format_bits(uint8_t format) {
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
                                      tcgen05_mma_kind_t kind, bool sparse,
-                                     bool ws) {
+                                     bool ws, unsigned compute_capability) {
   if (kind != TCGEN05_MMA_KIND_F8F6F4 && kind != TCGEN05_MMA_KIND_I8)
     fail("tcgen05_decode_narrow_mma_descriptor: kind must be f8f6f4 "
          "or i8");
+  // .kind::i8 is legal only on sm_100a/sm_101a/sm_110a; it is removed
+  // on sm_103a (Blackwell Ultra), sm_107a, and sm_120 (warp IMMA remains).
+  if (kind == TCGEN05_MMA_KIND_I8 && compute_capability != 100 &&
+      compute_capability != 101 && compute_capability != 110)
+    fail("tcgen05.mma .kind::i8 is legal only on sm_100a/sm_101a/sm_110a "
+         "and is not supported on sm_103a/sm_107a/sm_120 (fail-closed)");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
@@ -537,14 +543,14 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
   if (((idesc >> 24) & 0x7) != 0)
     fail("tcgen05.mma block-scaled descriptor bits 24-26 (UE5M3 "
          "scale type / 128-lane scale layout) are not supported");
-  // .scale_vec::1X/2X/4X requires sm_100a; on sm_103a block-scaled
-  // forms must use .block16/.block32 (PTX 8.8 family split).
-  if (compute_capability == 103 &&
+  // .scale_vec::1X/2X/4X requires sm_100a; on sm_103a/sm_107a/sm_110a+
+  // block-scaled forms must use .block16/.block32 (PTX 8.8 family split).
+  if (compute_capability != 100 &&
       (scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_1X ||
        scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_2X ||
        scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_4X))
-    fail("tcgen05.mma .scale_vec::NX requires sm_100a; on sm_103a "
-         "use .block16/.block32 (fail-closed)");
+    fail("tcgen05.mma .scale_vec::NX requires sm_100a; use "
+         ".block16/.block32 on sm_103a/sm_107a/sm_110a+ (fail-closed)");
   const std::string shape_error =
       tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
                               decoded.n);
@@ -702,9 +708,44 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
 uint32_t tcgen05_shared_k_major_chunk_address(
     const tcgen05_shared_descriptor_t &desc, uint32_t matrix_row,
     uint32_t packed_k_byte, uint32_t row_bytes) {
-  assert(!desc.leading_dimension_absolute &&
-         "TCGen05 MMA absolute leading-dimension mode is not implemented");
   assert((packed_k_byte % 16) == 0);
+  if (desc.leading_dimension_absolute) {
+    // PTX ISA 9.7.18.3.1.2 (sm_103a K=48B absolute leading-dimension mode):
+    // splits 48B K-rows across two 128B-aligned swizzled chunks; chunk 0
+    // starts at start_address (up to the 128B line end) and chunk 1 starts
+    // at leading_dimension_byte_offset (absolute CTA SMEM address).
+    if (desc.swizzle_mode != 2)
+      fail("tcgen05 absolute leading-dimension mode requires 128B swizzle "
+           "(16B atomicity, swizzle_mode=2)");
+    if (desc.base_offset != 0)
+      fail("tcgen05 absolute leading-dimension mode requires base_offset == 0");
+    if (row_bytes != 48)
+      fail("tcgen05 absolute leading-dimension mode is defined for K=48B "
+           "(K=96 FP4) operands only");
+    const uint32_t start_off = desc.start_address & 0x7fu;
+    const uint32_t chunk0_bytes = 128u - start_off;
+    const uint32_t sbo = desc.stride_dimension_byte_offset != 0
+                             ? desc.stride_dimension_byte_offset
+                             : 8u * 128u;
+    if (packed_k_byte < chunk0_bytes) {
+      const uint32_t base = desc.start_address & ~0x7fu;
+      const uint32_t offset = (matrix_row / 8) * sbo +
+                              (matrix_row % 8) * 128u + start_off +
+                              packed_k_byte;
+      return apply_swizzle(base, offset, 128u);
+    }
+    const uint32_t chunk1_addr = desc.leading_dimension_byte_offset;
+    const uint32_t chunk1_off = chunk1_addr & 0x7fu;
+    const uint32_t k_in_chunk1 = packed_k_byte - chunk0_bytes;
+    if (chunk1_off + k_in_chunk1 >= 128u)
+      fail("tcgen05 absolute leading-dimension mode chunk 1 overflows 128B "
+           "boundary");
+    const uint32_t base = chunk1_addr & ~0x7fu;
+    const uint32_t offset = (matrix_row / 8) * sbo +
+                            (matrix_row % 8) * 128u + chunk1_off +
+                            k_in_chunk1;
+    return apply_swizzle(base, offset, 128u);
+  }
   assert(desc.swizzle_mode != 1 &&
          "TCGen05 128B-with-32B-atomicity swizzle is reserved for "
          "transposed tf32 operands and is not legal here");

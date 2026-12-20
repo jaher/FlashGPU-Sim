@@ -1312,6 +1312,9 @@ public:
     bool arrive_drop = false;
     bool has_cta_mask = false;
     uint16_t cta_mask = 0;
+    bool layout_v1 = false;
+    bool phase_conditional = false;
+    bool has_report = false;
 
     void reset() {
       bar_id = (unsigned)-1;
@@ -1326,6 +1329,9 @@ public:
       arrive_drop = false;
       has_cta_mask = false;
       cta_mask = 0;
+      layout_v1 = false;
+      phase_conditional = false;
+      has_report = false;
     }
   };
   void set_mbarrier_info(int laneid, const mbarrier_info_t &info) {

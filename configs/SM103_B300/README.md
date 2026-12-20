@@ -33,9 +33,11 @@ are inherited from that model and carry the same assumptions.
   EX2 latency is not publicly documented and is kept at the B200
   value.
 - **FP64 collapse:** CC 10.3 FP64 throughput is 2 ops/clock/SM vs
-  64 on CC 10.0 (FP32:FP64 = 64:1, no FP64 tensor-core rate), so DP
-  initiation intervals scale 32x. FP64 code timed on this config
-  will be far slower than on B200, as on hardware.
+  64 on CC 10.0 (FP32:FP64 = 64:1, ~1.2 TFLOPS vs ~37 TFLOPS on B200,
+  no FP64 tensor-core rate). With 4 DP units x 32 lanes per SM,
+  `-ptx_opcode_initiation_dp 64,64,64,64,130` models 2 results/clock/SM
+  directly (note `SM100_B200` currently inherits the same consumer-derived
+  DP=64 setting rather than B200's 64 results/clock/SM = initiation 2).
 - **Removals:** `tcgen05.mma .kind::i8` and the
   `.scale_vec::1X/2X/4X` spellings are not legal on `sm_103a` and
   fail closed (warp-level IMMA remains; block-scaled forms use

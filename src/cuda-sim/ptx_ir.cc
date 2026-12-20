@@ -1196,6 +1196,18 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 32;  // two s16 lanes packed in 32 bits
       basic_type = 1;
       return 25;
+    case U8X4_TYPE:
+      size = 32;  // four u8 lanes packed in 32 bits
+      basic_type = 0;
+      return 30;
+    case S8X4_TYPE:
+      size = 32;  // four s8 lanes packed in 32 bits
+      basic_type = 1;
+      return 31;
+    case S2F6X2_TYPE:
+      size = 16;  // two s2f6 fixed-point lanes packed in 16 bits
+      basic_type = -1;
+      return 32;
     case F32_TYPE:
       size = 32;
       basic_type = -1;
@@ -1386,6 +1398,7 @@ static std::list<operand_info> check_operands(
       (opcode == CLC_QUERY_IS_CANCELED_OP) ||
       (opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
       (opcode == DP4A_OP) || (opcode == DP2A_OP) ||
+      (opcode == LDMATRIX_OP) ||
       (opcode == VABSDIFF_OP) || (opcode == VADD_OP) || (opcode == VMAD_OP) ||
       (opcode == VMAX_OP) || (opcode == VMIN_OP) || (opcode == VSET_OP) ||
       (opcode == VSHL_OP) || (opcode == VSHR_OP) || (opcode == VSUB_OP) ||
@@ -1618,6 +1631,7 @@ ptx_instruction::ptx_instruction(
       case TEST_WAIT_OPTION:
       case EXPECT_TX_OPTION:
       case COMPLETE_TX_OPTION:
+      case CHECK_LAYOUT_OPTION:
         m_barrier_op = last_ptx_inst_option;
         break;
       case WAIT_OPTION:
@@ -1694,6 +1708,7 @@ ptx_instruction::ptx_instruction(
       case RMI_OPTION:
       case RPI_OPTION:
       case RN_OPTION:
+      case RNA_OPTION:
       case RZ_OPTION:
       case RM_OPTION:
       case RP_OPTION:
@@ -1859,6 +1874,18 @@ ptx_instruction::ptx_instruction(
       case EVICT_LAST_OPTION:
       case EVICT_UNCHANGED_OPTION:
       case EVICT_NO_ALLOCATE_OPTION: {
+        if (opcode == LD_OP || opcode == ST_OP) {
+          // PTX ISA 8.8 256-bit ld/st .level2::eviction_priority allows
+          // only normal/first/last; unchanged and no_allocate fail closed.
+          if (last_ptx_inst_option == EVICT_UNCHANGED_OPTION ||
+              last_ptx_inst_option == EVICT_NO_ALLOCATE_OPTION) {
+            printf("GPGPU-Sim PTX: ERROR ** ld/st .level2::eviction_priority "
+                   "forbids evict_unchanged/evict_no_allocate (fail-closed)\n");
+            fflush(stdout);
+            exit(1);
+          }
+          break;
+        }
         if (opcode != CREATEPOLICY_OP) break;
         const unsigned priority =
             last_ptx_inst_option == EVICT_NORMAL_OPTION    ? 0
@@ -1957,6 +1984,36 @@ ptx_instruction::ptx_instruction(
       case IM2COL_NO_OFFS_W_OPTION:
       case FABRIC_OPTION:
       case GLOBAL_ADDRESS_OPTION:
+      case LAYOUT_V0_OPTION:
+      case LAYOUT_V1_OPTION:
+      case PHASE_TYPE_PRIMARY_OPTION:
+      case PHASE_TYPE_CONDITIONAL_OPTION:
+      case MBAR_COMPLETE_TX_16B_OPTION:
+      case MBAR_REPORT_FABRIC_OPTION:
+      case SYNC_RESTRICT_READS_OPTION:
+      case SYNC_RESTRICT_READ_OPTION:
+      case OP_RESTRICT_FETCHING_OPTION:
+      case COUNTED_BYTES_OPTION:
+      case CP_MASK_OPTION:
+      case MULTIMEM_OPTION:
+      case MMIO_OPTION:
+      case ACC_F16_OPTION:
+      case ACC_F32_OPTION:
+      case OVERRIDE_GLOBAL_ADDRESS_OPTION:
+      case OVERRIDE_GLOBAL_DIM_STRIDE_OPTION:
+      case OVERRIDE_GLOBAL_DIM_OPTION:
+      case FABRIC_SUBMIT_OPTION:
+      case FABRIC_TRY_GET_OPTION:
+      case FABRIC_TRY_PUT_OPTION:
+      case FABRIC_TRY_PULLRED_OPTION:
+      case FABRIC_TRY_RED_OPTION:
+      case FABRIC_TRY_ATOM_OPTION:
+      case BULK_OPTION:
+      case QUERY_OPTION:
+      case ALLOC_CLASS_LARGE_OPTION:
+      case ALLOC_SMALL_OPTION:
+      case ALLOC_LARGE_OPTION:
+      case ALLOC_SAME_OPTION:
       case RANK_OPTION:
       case BOX_DIM_OPTION:
       case GLOBAL_DIM_OPTION:
@@ -1985,6 +2042,7 @@ ptx_instruction::ptx_instruction(
       case TENSORMAP_OPTION:
       case READ_OPTION:
       case BULK_GROUP_OPTION:
+      case REDUCE_OPTION:
       case CLUSTER_OPTION:
       case SHARED_CTA_OPTION:
       case SHARED_CLUSTER_OPTION:
@@ -1994,6 +2052,8 @@ ptx_instruction::ptx_instruction(
       case CLC_DIM_Y_OPTION:
       case CLC_DIM_Z_OPTION:
       case M8N8_OPTION:
+      case M8N16_OPTION:
+      case M16N16_OPTION:
       case MBARRIER_INIT_OPTION:
       case TRANS_OPTION:
       case X1_OPTION:
@@ -2041,7 +2101,7 @@ ptx_instruction::ptx_instruction(
         // Decompression formats are tcgen05.cp qualifiers only; anywhere
         // else (e.g. a TMA sub-byte tensor type) they must fail closed
         // rather than parse and be silently ignored.
-        if (opcode != TCGEN05_CP_OP) {
+        if (opcode != TCGEN05_CP_OP && opcode != LDMATRIX_OP) {
           printf("Error: tcgen05.cp decompression format option on "
                  "non-tcgen05.cp opcode %s: %s\n",
                  g_opcode_string[opcode], source ? source : "");
@@ -2061,6 +2121,10 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_LD_RED_OPTION:
       case TCGEN05_WAIT_LD_OPTION:
       case TCGEN05_WAIT_ST_OPTION:
+      case TWO_PI_OPTION:
+      case PROXY_READONLY_OPTION:
+      case VALID_ADDR_OPTION:
+      case L1_32B_OPTION:
       case SCALED_N2_UE8M0_OPTION:
       case TMA_TILE_GATHER4_OPTION:
       case TMA_TILE_SCATTER4_OPTION:
@@ -2122,6 +2186,41 @@ ptx_instruction::ptx_instruction(
     if (m_noftz && opcode != ATOM_OP && opcode != RED_OP) {
       reject(".noftz outside atom/red");
     }
+    if ((scalar == U8X4_TYPE || scalar == S8X4_TYPE) &&
+        !(opcode == ADD_OP || opcode == SUB_OP || opcode == MIN_OP ||
+          opcode == MAX_OP || (opcode == NEG_OP && scalar == S8X4_TYPE))) {
+      reject("packed .s8x4/.u8x4 form (only add/sub/min/max, neg.s8x4)");
+    }
+    if ((scalar == S2F6X2_TYPE ||
+         (m_scalar_type.size() == 2 &&
+          m_scalar_type.back() == S2F6X2_TYPE)) &&
+        opcode != CVT_OP) {
+      reject(".s2f6x2 form (only cvt)");
+    }
+    if (has_option(TWO_PI_OPTION) &&
+        !((opcode == SIN_OP || opcode == COS_OP) &&
+          has_option(APPROX_OPTION) && has_option(FTZ_OPTION) &&
+          scalar == F32_TYPE)) {
+      reject(".2pi form (only sin/cos.approx.2pi.ftz.f32)");
+    }
+    if (has_option(RNA_OPTION) &&
+        !(opcode == CVT_OP && m_scalar_type.size() == 2 &&
+          m_scalar_type.front() == TF32_TYPE &&
+          m_scalar_type.back() == F32_TYPE)) {
+      reject(".rna form (only cvt.rna{.satfinite}.tf32.f32)");
+    }
+    if (has_option(PROXY_READONLY_OPTION) &&
+        !(opcode == LD_OP &&
+          (space_spec == global_space || space_spec == const_space ||
+           space_spec == undefined_space))) {
+      reject(".proxy::readonly form (only ld from global/const/generic)");
+    }
+    if ((has_option(VALID_ADDR_OPTION) || has_option(L1_32B_OPTION)) &&
+        !(opcode == PREFETCH_OP && has_option(VALID_ADDR_OPTION) &&
+          has_option(L1_32B_OPTION) &&
+          (space_spec == global_space || space_spec == undefined_space))) {
+      reject(".valid_addr form (only prefetch{.global}.L1::32B.valid_addr)");
+    }
     if (opcode == ATOM_OP || opcode == RED_OP) {
       const bool f32_rmw = scalar == F32_TYPE &&
                            (m_atomic_spec == ATOMIC_ADD ||
@@ -2147,7 +2246,9 @@ ptx_instruction::ptx_instruction(
    * cp.reduce.async.bulk uses the same opcode path but carries a scalar
    * reduction type such as .f32, so preserve it when present.
    */
-  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP) {
+  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP || opcode == FABRIC_OP ||
+      opcode == MULTIMEM_CP_OP ||
+      (opcode == ST_OP && m_scalar_type.empty())) {  // st.bulk has no type
     if (m_scalar_type.empty()) {
       m_scalar_type.push_back(B64_TYPE);
     }

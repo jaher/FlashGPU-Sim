@@ -19,6 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bison \
     build-essential \
     ca-certificates \
+    curl \
+    ca-certificates \
     cmake \
     curl \
     flex \
@@ -38,6 +40,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=uv /uv /uvx /usr/local/bin/
+
+# Rust toolchain (fgpu-sim port + verification; standing rule: containers
+# must include everything needed to build/test the code)
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH="${CARGO_HOME}/bin:${PATH}"
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default --default-toolchain stable \
+    && chmod -R a+w ${RUSTUP_HOME} ${CARGO_HOME} \
+    && cargo --version && rustc --version
+
 
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
 ENV UV_LINK_MODE=copy

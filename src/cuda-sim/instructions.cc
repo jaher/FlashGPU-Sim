@@ -61,6 +61,7 @@ class ptx_recognizer;
 #include "../gpgpu-sim/flash/elect.h"
 #include "../gpgpu-sim/flash/cluster_launch_control.h"
 #include "../gpgpu-sim/flash/mbarrier.h"
+#include "../gpgpu-sim/flash/fabric_endpoint.h"
 #include "../gpgpu-sim/flash/ld_st_matrix.h"
 #include "../gpgpu-sim/flash/tcgen05.h"
 #include "../gpgpu-sim/flash/tma.h"
@@ -113,7 +114,14 @@ static void reject_unsupported_atom_red(const ptx_instruction *pI,
   if (pI->get_vector() != 0 && !v2_f32_rmw)
     reason = "vector form is not supported (only .v2.f32 add/min/max)";
   else if (is_red && ptx_has_option(pI, ASYNC_OPTION) &&
-           !(ptx_has_option(pI, RELAXED_OPTION) &&
+           !((ptx_has_option(pI, RELEASE_OPTION) &&
+              (ptx_has_option(pI, GPU_OPTION) ||
+               ptx_has_option(pI, SYS_OPTION)) &&
+              pI->get_num_operands() == 2 &&
+              pI->get_atomic() == ATOMIC_ADD &&
+              (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+               pI->get_type() == U64_TYPE || pI->get_type() == S64_TYPE)) ||
+             (ptx_has_option(pI, RELAXED_OPTION) &&
              ptx_has_option(pI, CLUSTER_OPTION) &&
              ptx_has_option(pI, SHARED_CLUSTER_OPTION) &&
              ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES) &&
@@ -128,11 +136,11 @@ static void reject_unsupported_atom_red(const ptx_instruction *pI,
               pI->get_atomic() == ATOMIC_DEC) &&
              (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
               pI->get_type() == B32_TYPE || pI->get_type() == U64_TYPE ||
-              pI->get_type() == S64_TYPE || pI->get_type() == B64_TYPE)))
+              pI->get_type() == S64_TYPE || pI->get_type() == B64_TYPE))))
     reason =
         "red.async requires .relaxed.cluster.shared::cluster."
         "mbarrier::complete_tx::bytes with an integer operation/type and "
-        "an mbarrier operand";
+        "an mbarrier operand, or .release.{gpu,sys}.add.{u32,s32,u64,s64}";
   else if (is_red && ptx_has_option(pI, ACQUIRE_OPTION))
     reason = "red.acquire is not a valid PTX red ordering";
   else if (is_red && (pI->get_atomic() == ATOMIC_CAS ||
@@ -1496,6 +1504,45 @@ unsigned packed16x2_add(unsigned a, unsigned b) {
   unsigned hi = (((a >> 16) & 0xFFFFu) + ((b >> 16) & 0xFFFFu)) & 0xFFFFu;
   return (hi << 16) | lo;
 }
+// Packed .u8x4/.s8x4: four independent 8-bit lanes, lane 0 in the
+// least significant byte.  .sat clamps each lane to its type range.
+unsigned packed8x4_arith(unsigned a, unsigned b, bool is_signed,
+                         bool subtract, bool sat) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 4; lane++) {
+    int av = static_cast<int>((a >> (8 * lane)) & 0xFFu);
+    int bv = static_cast<int>((b >> (8 * lane)) & 0xFFu);
+    if (is_signed) {
+      if (av & 0x80) av -= 0x100;
+      if (bv & 0x80) bv -= 0x100;
+    }
+    int r = subtract ? av - bv : av + bv;
+    if (sat) {
+      const int lo = is_signed ? -128 : 0;
+      const int hi = is_signed ? 127 : 255;
+      if (r < lo) r = lo;
+      if (r > hi) r = hi;
+    }
+    result |= (static_cast<unsigned>(r) & 0xFFu) << (8 * lane);
+  }
+  return result;
+}
+unsigned packed8x4_minmax(unsigned a, unsigned b, bool is_signed,
+                          bool is_max, bool relu) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 4; lane++) {
+    int av = static_cast<int>((a >> (8 * lane)) & 0xFFu);
+    int bv = static_cast<int>((b >> (8 * lane)) & 0xFFu);
+    if (is_signed) {
+      if (av & 0x80) av -= 0x100;
+      if (bv & 0x80) bv -= 0x100;
+    }
+    int r = is_max ? (av > bv ? av : bv) : (av < bv ? av : bv);
+    if (relu && r < 0) r = 0;
+    result |= (static_cast<unsigned>(r) & 0xFFu) << (8 * lane);
+  }
+  return result;
+}
 unsigned packed16x2_minmax(unsigned a, unsigned b, bool is_signed,
                            bool is_max, bool relu) {
   unsigned result = 0;
@@ -1591,6 +1638,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U16X2_TYPE:
     case S16X2_TYPE:
       data.u32 = packed16x2_add(src1_data.u32, src2_data.u32);
+      break;
+    case U8X4_TYPE:
+    case S8X4_TYPE:
+      data.u32 = packed8x4_arith(src1_data.u32, src2_data.u32,
+                                 i_type == S8X4_TYPE, false,
+                                 pI->saturation_mode() != 0);
       break;
     case F16X2_TYPE: {
       bool ftz = false;
@@ -2221,7 +2274,8 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
   // (i.e. copy src1_data to dst)
   if (data_ready) {
     mem->write(effective_address, size / 8, &op_result.s64, thread, pI);
-    if (is_red && ptx_has_option(pI, ASYNC_OPTION)) {
+    if (is_red && ptx_has_option(pI, ASYNC_OPTION) &&
+        pI->get_num_operands() > 2) {  // release form has no mbarrier
       // The reduction is visible before the mbarrier transaction
       // completes; byte count is the reduction type size.
       const operand_info &mbar = pI->src2();
@@ -2564,6 +2618,15 @@ void tcgen05_fence_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void cp_async_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // PTX ISA: cp.async requires sm_80 or higher (not sm_75).
+  const unsigned ptx_target = thread->get_ptx_version().target();
+  if (ptx_target < 80) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** cp.async requires sm_80 or higher "
+            "(target sm_%u, fail-closed): %s\n",
+            ptx_target, pI->to_string().c_str());
+    abort();
+  }
   const int opcode = pI->get_opcode();
   if (opcode == CP_ASYNC_MBARRIER_ARRIVE_OP) {
     assert(pI->get_num_operands() == 1);
@@ -3413,6 +3476,22 @@ void copysign_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }
 
+namespace {
+// sin/cos.approx.2pi.ftz.f32: the input is in cycles, so the argument is
+// 2*pi*a.  .ftz flushes subnormal inputs and results to signed zero.
+// The double evaluation keeps the approx result correctly rounded for
+// the reduced arguments the form is meant for; large arguments lose
+// phase precision exactly as an approximate SFU form may.
+float sin_cos_2pi_ftz(float a, bool is_sin) {
+  if ((bits_from_f32(a) & 0x7f800000u) == 0) a = std::copysign(0.0f, a);
+  const double angle = 6.283185307179586476925286766559 * (double)a;
+  float r = (float)(is_sin ? std::sin(angle) : std::cos(angle));
+  if ((bits_from_f32(r) & 0x7f800000u) == 0 && r != 0)
+    r = std::copysign(0.0f, r);
+  return r;
+}
+}  // namespace
+
 void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();
@@ -3423,7 +3502,9 @@ void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   switch (i_type) {
     case F32_TYPE:
-      d.f32 = cos(a.f32);
+      d.f32 = ptx_has_option(pI, TWO_PI_OPTION)
+                  ? sin_cos_2pi_ftz(a.f32, false)
+                  : cos(a.f32);
       break;
     default:
       printf("Execution error: type mismatch with instruction\n");
@@ -4340,6 +4421,111 @@ bool cvt_packed_narrow_impl(const ptx_instruction *pI,
   abort();
 }
 
+
+// cvt with .s2f6x2: each lane is an 8-bit two's-complement fixed-point
+// value xx.xxxxxx, i.e. s8 * 2^-6, range [-2, 127/64], with no inf/NaN
+// encoding.  Forms (PTX ISA 9.5):
+//   cvt.{rn,rz}.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.f32 d,a,b{,s}
+//   cvt.{rn,rz}.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.bf16x2 d,a{,s}
+//   cvt.rn{.satfinite}{.relu}{.scaled::n2::ue8m0}.bf16x2.s2f6x2 d,a{,s}
+// The first source occupies the upper lane, as for f16x2/bf16x2.
+// .scaled::n2::ue8m0 divides by the per-lane ue8m0 scale when
+// converting to s2f6x2 and multiplies when converting from it.
+// .satfinite is mandatory towards s2f6x2: overflow clamps and NaN
+// yields +MAX_NORM (127/64).
+bool cvt_s2f6x2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const unsigned to_type = pI->get_type();
+  const unsigned from_type = pI->get_type2();
+  if (to_type != S2F6X2_TYPE && from_type != S2F6X2_TYPE) return false;
+  bool relu = false, satfinite = false, scaled = false;
+  for (int op : pI->get_options()) {
+    relu |= op == RELU_OPTION;
+    satfinite |= op == SATFINITE_OPTION;
+    scaled |= op == SCALED_N2_UE8M0_OPTION;
+  }
+  const unsigned rounding = pI->rounding_mode();
+  const operand_info &dst = pI->dst();
+  const std::vector<operand_info> &ops = pI->get_operands();
+  auto fail = [&](const char *what) {
+    printf("GPGPU-Sim PTX: ERROR ** unsupported %s: %s\n", what,
+           pI->to_string().c_str());
+    abort();
+  };
+  auto scale_for = [&](int lane, size_t operand_index) {
+    if (!scaled) return 1.0;
+    if (ops.size() <= operand_index) fail("scaled s2f6x2 cvt scale operand");
+    uint32_t scale =
+        thread->get_operand_value(ops[operand_index], dst, U32_TYPE, thread, 1)
+            .u32;
+    uint32_t code = (scale >> (8 * (1 - lane))) & 0xff;
+    return code == 0xff ? NAN
+                        : std::ldexp(1.0, static_cast<int>(code) - 127);
+  };
+  auto encode_lane = [&](double value) -> uint32_t {
+    if (std::isnan(value)) return 127;  // +MAX_NORM under .satfinite
+    if (relu && value < 0) value = 0;
+    double scaled_value = value * 64.0;
+    double rounded = rounding == RZ_OPTION
+                         ? std::trunc(scaled_value)
+                         : std::nearbyint(scaled_value);  // rn: ties to even
+    if (rounded > 127) rounded = 127;
+    if (rounded < -128) rounded = -128;
+    return static_cast<uint32_t>(static_cast<int>(rounded)) & 0xff;
+  };
+
+  ptx_reg_t result;
+  result.u64 = 0;
+  if (to_type == S2F6X2_TYPE) {
+    if (!satfinite) fail("s2f6x2 cvt without .satfinite");
+    if (rounding != RN_OPTION && rounding != RZ_OPTION)
+      fail("s2f6x2 cvt rounding (only .rn/.rz)");
+    double src[2];
+    size_t scale_index;
+    if (from_type == F32_TYPE) {
+      if (ops.size() < 3) fail("s2f6x2.f32 cvt operand count");
+      src[0] = thread->get_operand_value(ops[1], dst, F32_TYPE, thread, 1).f32;
+      src[1] = thread->get_operand_value(ops[2], dst, F32_TYPE, thread, 1).f32;
+      scale_index = 3;
+    } else if (from_type == BF16X2_TYPE) {
+      uint32_t packed =
+          thread->get_operand_value(ops[1], dst, U32_TYPE, thread, 1).u32;
+      src[0] = f32_from_bits((packed >> 16) << 16);
+      src[1] = f32_from_bits((packed & 0xffff) << 16);
+      scale_index = 2;
+    } else {
+      fail("s2f6x2 cvt source (only .f32/.bf16x2)");
+      return true;
+    }
+    uint32_t packed = 0;
+    for (int lane = 0; lane < 2; lane++) {
+      double value = src[lane] / scale_for(lane, scale_index);
+      packed |= encode_lane(value) << (8 * (1 - lane));
+    }
+    result.u32 = packed;
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return true;
+  }
+  // bf16x2.s2f6x2
+  if (to_type != BF16X2_TYPE) fail("s2f6x2 cvt destination (only .bf16x2)");
+  if (rounding != RN_OPTION) fail("bf16x2.s2f6x2 cvt rounding (only .rn)");
+  uint32_t packed =
+      thread->get_operand_value(ops[1], dst, U32_TYPE, thread, 1).u32;
+  uint32_t out = 0;
+  for (int lane = 0; lane < 2; lane++) {
+    int code = static_cast<int>((packed >> (8 * (1 - lane))) & 0xff);
+    if (code & 0x80) code -= 0x100;
+    double value = code / 64.0 * scale_for(lane, 2);
+    if (relu && value < 0) value = 0;
+    uint16_t bf16 = static_cast<uint16_t>(
+        narrow_encode({8, 7, 127, true, 0x7fc0, false}, 16, value,
+                      RN_OPTION, 0, 0, false, satfinite));
+    out |= static_cast<uint32_t>(bf16) << (16 * (1 - lane));
+  }
+  result.u32 = out;
+  thread->set_operand_value(dst, result, to_type, thread, pI);
+  return true;
+}
+
 }  // namespace
 
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4350,8 +4536,36 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned rounding_mode = pI->rounding_mode();
   unsigned saturation_mode = pI->saturation_mode();
 
+  // cvt.rna{.satfinite}.tf32.f32: round to nearest, ties away from
+  // zero, keeping the top 10 mantissa bits.  A discarded field of
+  // exactly half an ulp (0x1000) rounds the magnitude up, unlike .rn.
+  if (rounding_mode == RNA_OPTION) {
+    ptx_reg_t src = thread->get_operand_value(src1, dst, F32_TYPE, thread, 1);
+    const uint32_t bits = src.u32;
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t magnitude = bits & 0x7fffffffu;
+    const bool satfinite = ptx_has_option(pI, SATFINITE_OPTION);
+    uint32_t result;
+    if (magnitude > 0x7f800000u) {
+      result = 0x7fc00000u;  // NaN stays a quiet NaN
+    } else if (magnitude == 0x7f800000u) {
+      result = satfinite ? (sign | 0x7f7fe000u) : bits;  // inf / max finite
+    } else {
+      uint32_t kept = magnitude >> 13;
+      if ((magnitude & 0x1fffu) >= 0x1000u) kept += 1;
+      result = sign | (kept << 13);
+      if ((result & 0x7fffffffu) >= 0x7f800000u && satfinite)
+        result = sign | 0x7f7fe000u;
+    }
+    ptx_reg_t data;
+    data.u64 = result;
+    thread->set_operand_value(dst, data, TF32_TYPE, thread, pI);
+    return;
+  }
+
   // Packed narrow-float cvt (x2/x4, .rs, .scaled::n2::ue8m0,
   // .relu/.satfinite): subsumes the former x2-only e4m3/e5m2/e2m1 path.
+  if (cvt_s2f6x2_impl(pI, thread)) return;
   if (cvt_packed_narrow_impl(pI, thread)) return;
 
 
@@ -5160,6 +5374,16 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   decode_space(space, thread, src1, mem, addr);
 
+  if (ptx_has_option(pI, MMIO_OPTION) &&
+      (space != global_space || !ptx_has_option(pI, SYS_OPTION) ||
+       !(ptx_has_option(pI, ACQUIRE_OPTION) ||
+         ptx_has_option(pI, RELAXED_OPTION)))) {
+    printf("GPGPU-Sim ERROR: ld.mmio requires "
+           ".{acquire,relaxed}.sys global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
+
   size_t size;
   int t;
   data.u64 = 0;
@@ -5169,6 +5393,24 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
   else if (vector_spec == V3_TYPE) nbytes *= 3;
   else if (vector_spec == V4_TYPE) nbytes *= 4;
   else if (vector_spec == V8_TYPE) nbytes *= 8;
+  // PTX ISA 8.8 256-bit ld (.v8.32b / .v4.64b): sm_100+ and global space only.
+  if (nbytes == 32) {
+    const unsigned ptx_target = thread->get_ptx_version().target();
+    if (ptx_target < 100) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** 256-bit ld requires sm_100 or higher "
+              "(target sm_%u, fail-closed): %s\n",
+              ptx_target, pI->to_string().c_str());
+      abort();
+    }
+    if (space != global_space) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** 256-bit ld is only legal on global "
+              "state space (fail-closed): %s\n",
+              pI->to_string().c_str());
+      abort();
+    }
+  }
   if (dsm_note_fabric(thread, pI, flash_gpgpu_sim::dsm_op_kind::load, nullptr,
                       nbytes)) {
     thread->m_last_effective_address = addr;
@@ -5454,10 +5696,147 @@ void multimem_ld_reduce_impl(const ptx_instruction *pI, ptx_thread_info *thread)
   multimem_exec(pI, thread, 0);
 }
 void multimem_st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // multimem.st.async.release.{gpu,sys}{.global}.type [a], b;
+  if (ptx_has_option(pI, ASYNC_OPTION) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)))) {
+    printf("GPGPU-Sim ERROR: multimem.st.async requires "
+           ".release.{gpu,sys} (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
   multimem_exec(pI, thread, 1);
 }
 void multimem_red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // multimem.red.async.release.{gpu,sys}{.global}.add.{u32,s32,u64} [a], b;
+  if (ptx_has_option(pI, ASYNC_OPTION) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)) &&
+        pI->get_atomic() == ATOMIC_ADD &&
+        (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+         pI->get_type() == U64_TYPE))) {
+    printf("GPGPU-Sim ERROR: multimem.red.async requires "
+           ".release.{gpu,sys}.add.{u32,s32,u64} (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
   multimem_exec(pI, thread, 2);
+}
+void fabric_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  flash_gpgpu_sim::handle_fabric_inst(pI, thread);
+}
+void multimem_cp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // multimem.cp.async.bulk{.weak}{.relaxed.scope}.global.shared::cta
+  //   .bulk_group{.cp_mask} [dst], [src], size{, byteMask};
+  // multimem.cp.reduce.async.bulk{.relaxed.scope}.global.shared::cta
+  //   .bulk_group.redOp.type [dst], [src], size;
+  // Synchronous execution: the copy/reduction lands in every multicast
+  // target (or the single global location) before the next instruction,
+  // so the bulk group is complete on commit.
+  auto fatal = [&](const char *what) {
+    printf("GPGPU-Sim ERROR: multimem.cp %s (fail-closed)\n", what);
+    fflush(stdout);
+    abort();
+  };
+  if (!ptx_has_option(pI, ASYNC_OPTION) || !ptx_has_option(pI, BULK_OPTION) ||
+      !ptx_has_option(pI, BULK_GROUP_OPTION))
+    fatal("requires .async.bulk.bulk_group");
+  const bool reduce = ptx_has_option(pI, REDUCE_OPTION);
+  const bool cp_mask = ptx_has_option(pI, CP_MASK_OPTION);
+  if (pI->get_num_operands() < 3) fatal("too few operands");
+  const operand_info &dst = pI->dst();
+  const operand_info &src = pI->src1();
+  uint64_t dst_addr =
+      thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+  uint32_t src_addr =
+      thread->get_operand_value(src, src, U32_TYPE, thread, 1).u32;
+  uint64_t size =
+      thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE, thread, 1)
+          .u64;
+  if (size == 0 || size % 16 != 0 || (dst_addr & 15) || (src_addr & 15))
+    fatal("size/alignment must be nonzero multiples of 16");
+  uint16_t bytemask = 0xffff;
+  if (cp_mask) {
+    if (reduce) fatal(".cp_mask on cp.reduce form");
+    if (pI->get_num_operands() < 4) fatal(".cp_mask missing byteMask");
+    bytemask =
+        thread->get_operand_value(pI->src3(), pI->src3(), U32_TYPE, thread, 1)
+            .u32 &
+        0xffff;
+  }
+  if (flash_vm::check_access(dst_addr, size, true) != 0)
+    fatal("destination unmapped or access denied");
+  std::vector<uint8_t> buf(size);
+  thread->m_shared_mem->read(src_addr, size, buf.data());
+  auto targets = flash_vm::multicast_targets(dst_addr, size);
+  unsigned type = pI->get_type();
+  unsigned op = pI->get_atomic();
+  if (reduce) {
+    const size_t elem = multimem_elem_bytes(type);
+    auto apply = [&](uint8_t *old_bytes) {
+      for (uint64_t off = 0; off < size; off += elem) {
+        uint64_t a = 0, b = 0;
+        std::memcpy(&a, old_bytes + off, elem);
+        std::memcpy(&b, &buf[off], elem);
+        uint64_t r;
+        if (op == ATOMIC_INC || op == ATOMIC_DEC) {
+          uint32_t bound = (uint32_t)b;
+          uint32_t v = (uint32_t)a;
+          r = op == ATOMIC_INC ? (v >= bound ? 0 : v + 1)
+                               : (v == 0 || v > bound ? bound : v - 1);
+        } else {
+          r = multimem_reduce_elem(op, type, a, b);
+        }
+        std::memcpy(old_bytes + off, &r, elem);
+      }
+    };
+    if (!targets.empty()) {
+      for (auto &t : targets) {
+        std::lock_guard<std::mutex> lock(t.backing->mutex);
+        apply(t.backing->data + t.offset);
+      }
+    } else {
+      memory_space_t space = global_space;
+      memory_space *mem = NULL;
+      addr_t eff = (addr_t)dst_addr;
+      decode_space(space, thread, dst, mem, eff);
+      std::vector<uint8_t> old(size);
+      mem->read(eff, size, old.data());
+      apply(old.data());
+      mem->write(eff, size, old.data(), thread, pI);
+    }
+  } else if (!targets.empty()) {
+    for (auto &t : targets) {
+      std::lock_guard<std::mutex> lock(t.backing->mutex);
+      if (cp_mask) {
+        for (uint64_t chunk = 0; chunk < size / 16; chunk++)
+          for (int byte = 0; byte < 16; byte++)
+            if (bytemask & (1u << byte))
+              t.backing->data[t.offset + chunk * 16 + byte] =
+                  buf[chunk * 16 + byte];
+      } else {
+        std::memcpy(t.backing->data + t.offset, buf.data(), size);
+      }
+    }
+  } else {
+    memory_space_t space = global_space;
+    memory_space *mem = NULL;
+    addr_t eff = (addr_t)dst_addr;
+    decode_space(space, thread, dst, mem, eff);
+    if (cp_mask) {
+      for (uint64_t chunk = 0; chunk < size / 16; chunk++)
+        for (int byte = 0; byte < 16; byte++)
+          if (bytemask & (1u << byte))
+            mem->write(eff + chunk * 16 + byte, 1,
+                       &buf[chunk * 16 + byte], thread, pI);
+    } else {
+      mem->write(eff, size, buf.data(), thread, pI);
+    }
+  }
+  thread->m_last_effective_address = dst_addr;
+  thread->m_last_memory_space = global_space;
 }
 
 
@@ -6414,17 +6793,40 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
   // cannot be specified for the three-input operation. Previously
   // integer forms silently dropped the third input and the other
   // float forms executed a form PTX does not define.
-  if (num_operands == 4 && i_type != F32_TYPE) {
+  if (num_operands == 4) {
+    const unsigned ptx_target = thread->get_ptx_version().target();
+    if (ptx_target < 100) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s requires sm_100 or "
+              "higher (target sm_%u, fail-closed): %s\n",
+              maximum ? "max" : "min", ptx_target, pI->to_string().c_str());
+      abort();
+    }
+    if (i_type != F32_TYPE) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s is .f32 only "
+              "(fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+    if (mods.xorsign) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s.xorsign.f32 is "
+              "illegal (fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+    if (pI->relu_mode()) {
+      fprintf(stderr,
+              "GPGPU-Sim PTX: ERROR ** three-input %s.relu.f32 is "
+              "illegal (fail-closed): %s\n",
+              maximum ? "max" : "min", pI->to_string().c_str());
+      abort();
+    }
+  } else if (pI->relu_mode() && i_type != S32_TYPE && i_type != S16X2_TYPE) {
     fprintf(stderr,
-            "GPGPU-Sim PTX: ERROR ** three-input %s is .f32 only "
+            "GPGPU-Sim PTX: ERROR ** .relu on %s requires .s32/.s16x2 "
             "(fail-closed): %s\n",
-            maximum ? "max" : "min", pI->to_string().c_str());
-    abort();
-  }
-  if (num_operands == 4 && mods.xorsign) {
-    fprintf(stderr,
-            "GPGPU-Sim PTX: ERROR ** three-input %s.xorsign.f32 is "
-            "illegal (fail-closed): %s\n",
             maximum ? "max" : "min", pI->to_string().c_str());
     abort();
   }
@@ -6447,6 +6849,12 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
     case S16X2_TYPE:
       d.u32 = packed16x2_minmax(a.u32, b.u32, true, maximum, pI->relu_mode());
       break;
+    case U8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, false, maximum, false);
+      break;
+    case S8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, true, maximum, pI->relu_mode());
+      break;
     case U32_TYPE:
       d.u32 = maximum ? MY_MAX_I(a.u32, b.u32) : MY_MIN_I(a.u32, b.u32);
       break;
@@ -6458,6 +6866,7 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
       break;
     case S32_TYPE:
       d.s32 = maximum ? MY_MAX_I(a.s32, b.s32) : MY_MIN_I(a.s32, b.s32);
+      if (pI->relu_mode() && d.s32 < 0) d.s32 = 0;
       break;
     case S64_TYPE:
       d.s64 = maximum ? MY_MAX_I(a.s64, b.s64) : MY_MIN_I(a.s64, b.s64);
@@ -7231,6 +7640,26 @@ void neg_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U64_TYPE:
       assert(0);
       break;
+    case S8X4_TYPE: {
+      unsigned result = 0;
+      for (unsigned lane = 0; lane < 4; lane++) {
+        int v = static_cast<int>((src1_data.u32 >> (8 * lane)) & 0xFFu);
+        if (v & 0x80) v -= 0x100;
+        result |= (static_cast<unsigned>(-v) & 0xFFu) << (8 * lane);
+      }
+      data.u32 = result;
+      break;
+    }
+    case S16X2_TYPE: {
+      unsigned result = 0;
+      for (unsigned lane = 0; lane < 2; lane++) {
+        int v = static_cast<int>((src1_data.u32 >> (16 * lane)) & 0xFFFFu);
+        if (v & 0x8000) v -= 0x10000;
+        result |= (static_cast<unsigned>(-v) & 0xFFFFu) << (16 * lane);
+      }
+      data.u32 = result;
+      break;
+    }
     case F16_TYPE:
       data.f16 = 0.0f - src1_data.f16;
       break;  // assert(0); break;
@@ -8782,7 +9211,9 @@ void sin_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   switch (i_type) {
     case F32_TYPE:
-      d.f32 = sin(a.f32);
+      d.f32 = ptx_has_option(pI, TWO_PI_OPTION)
+                  ? sin_cos_2pi_ftz(a.f32, true)
+                  : sin(a.f32);
       break;
     default:
       printf("Execution error: type mismatch with instruction\n");
@@ -8987,6 +9418,37 @@ void ssy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // st.bulk{.weak}{.shared::cta} [a], size, initval;  (initval must be 0)
+  if (ptx_has_option(pI, BULK_OPTION) &&
+      !ptx_has_option(pI, BULK_GROUP_OPTION)) {
+    const operand_info &dst = pI->dst();
+    uint64_t addr =
+        thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+    uint64_t size =
+        thread->get_operand_value(pI->src1(), pI->src1(), U64_TYPE, thread, 1)
+            .u64;
+    uint64_t initval =
+        thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE, thread, 1)
+            .u64;
+    memory_space_t space = pI->get_space();
+    normalize_scoped_shared_space(space, pI);
+    memory_space *mem = NULL;
+    addr_t eff = (addr_t)addr;
+    decode_space(space, thread, dst, mem, eff);
+    if (initval != 0 || size == 0 || size % 8 != 0 || size > 16777216 ||
+        space != shared_space) {
+      printf("GPGPU-Sim ERROR: st.bulk requires shared::cta, size a "
+             "nonzero multiple of 8 up to 16777216, initval 0 "
+             "(fail-closed)\n");
+      fflush(stdout);
+      abort();
+    }
+    std::vector<uint8_t> zeros(size, 0);
+    mem->write(eff & 0xFFFFFFFFULL, size, zeros.data(), thread, pI);
+    thread->m_last_effective_address = eff;
+    thread->m_last_memory_space = space;
+    return;
+  }
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();  // may be scalar or vector of regs
   unsigned type = pI->get_type();
@@ -9004,6 +9466,25 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   addr_t addr = addr_reg.u64;
 
   decode_space(space, thread, dst, mem, addr);
+
+  const bool st_async = ptx_has_option(pI, ASYNC_OPTION);
+  const bool st_mmio = ptx_has_option(pI, MMIO_OPTION);
+  if (st_mmio && space != global_space) {
+    printf("GPGPU-Sim ERROR: st.mmio requires global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
+  if (st_async && !ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)) &&
+        space == global_space)) {
+    printf("GPGPU-Sim ERROR: st.async requires "
+           ".shared::cluster.mbarrier::complete_tx::bytes or "
+           ".release.{gpu,sys} global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
 
   size_t size;
   int t;
@@ -9051,10 +9532,28 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     if (vector_spec == V4_TYPE) vector_width = 4;
     if (vector_spec == V8_TYPE) vector_width = 8;
     assert(vector_width == src1.get_vect_nelem());
+    const size_t element_bytes = size / 8;
+    // PTX ISA 8.8 256-bit st (.v8.32b / .v4.64b): sm_100+ and global space only.
+    if (vector_width * element_bytes == 32) {
+      const unsigned ptx_target = thread->get_ptx_version().target();
+      if (ptx_target < 100) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: ERROR ** 256-bit st requires sm_100 or higher "
+                "(target sm_%u, fail-closed): %s\n",
+                ptx_target, pI->to_string().c_str());
+        abort();
+      }
+      if (space != global_space) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: ERROR ** 256-bit st is only legal on global "
+                "state space (fail-closed): %s\n",
+                pI->to_string().c_str());
+        abort();
+      }
+    }
 
     ptx_reg_t values[8] = {};
     thread->get_vector_operand_values(src1, values, vector_width);
-    const size_t element_bytes = size / 8;
     // Preserve the upstream DSM transaction for valid contiguous shared
     // vectors. Sink operands are a global-memory form in PTX 8.8.
     uint8_t buffer[8 * sizeof(uint64_t)] = {};
@@ -9067,6 +9566,21 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
                    thread, pI);
       }
     }
+  }
+  if (st_async && ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES)) {
+    if (pI->get_num_operands() < 3) {
+      printf("GPGPU-Sim ERROR: st.async mbarrier form missing mbarrier "
+             "operand (fail-closed)\n");
+      fflush(stdout);
+      abort();
+    }
+    const operand_info &mbar = pI->src2();
+    uint64_t mbar_addr =
+        thread->get_operand_value(mbar, mbar, U64_TYPE, thread, 1).u64;
+    unsigned bytes = (unsigned)(size / 8);
+    if (vector_spec == V2_TYPE) bytes *= 2;
+    if (vector_spec == V4_TYPE) bytes *= 4;
+    flash_gpgpu_sim::complete_tx_for_red_async(thread, mbar_addr, bytes);
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = space;
@@ -9142,6 +9656,22 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;
       break;  // assert(0); break;
+    case U16X2_TYPE:
+    case S16X2_TYPE:
+      data.u32 =
+          (((src1_data.u32 & 0xFFFFu) - (src2_data.u32 & 0xFFFFu)) &
+           0xFFFFu) |
+          (((((src1_data.u32 >> 16) & 0xFFFFu) -
+             ((src2_data.u32 >> 16) & 0xFFFFu)) &
+            0xFFFFu)
+           << 16);
+      break;
+    case U8X4_TYPE:
+    case S8X4_TYPE:
+      data.u32 = packed8x4_arith(src1_data.u32, src2_data.u32,
+                                 i_type == S8X4_TYPE, true,
+                                 pI->saturation_mode() != 0);
+      break;
     case F16X2_TYPE: {
       bool ftz = false;
       for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;

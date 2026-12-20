@@ -1110,12 +1110,6 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
       static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
           10 +
       static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
-  // .kind::i8 is legal only on sm_100a/sm_110a; it was removed on
-  // sm_103a (Blackwell Ultra), where warp-level IMMA remains.
-  if (kind == TCGEN05_MMA_KIND_I8 && compute_capability == 103)
-    tcgen05_fail("tcgen05.mma .kind::i8 is not legal on sm_103a "
-                 "(Blackwell Ultra); use warp-level IMMA "
-                 "(fail-closed)");
   if (block_scaled) {
     desc = tcgen05_decode_block_scaled_mma_descriptor(
         idesc, cta_group, kind, tcgen05_scale_qualifier(pI),
@@ -1126,7 +1120,8 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                                          is_ws);
   } else {
     desc = tcgen05_decode_narrow_mma_descriptor(idesc, cta_group, kind,
-                                                sparse, is_ws);
+                                                sparse, is_ws,
+                                                compute_capability);
   }
   if (kind_bf16) tcgen05_validate_kind_bf16_descriptor(desc);
   if (ashift && desc.m != 128 && desc.m != 256)
@@ -1370,6 +1365,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
       } else {
         tcgen05_shared_descriptor_t a_desc =
             tcgen05_decode_shared_descriptor(a_desc_value);
+        if (a_desc.leading_dimension_absolute &&
+            compute_capability != 103 && compute_capability != 107)
+          tcgen05_fail("tcgen05 shared descriptor absolute leading-dimension "
+                       "mode (bit 52) requires sm_103a/sm_107a (fail-closed)");
         a_packed = desc.transpose_a
                        ? tcgen05_read_shared_narrow_mn_major(
                              a_desc, kind, desc.a_type, a_tile_rows,
@@ -1447,6 +1446,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     std::vector<uint32_t> b_phys(static_cast<size_t>(desc.k) * n_phys, 0);
     tcgen05_shared_descriptor_t b_desc =
         tcgen05_decode_shared_descriptor(b_desc_value);
+    if (b_desc.leading_dimension_absolute &&
+        compute_capability != 103 && compute_capability != 107)
+      tcgen05_fail("tcgen05 shared descriptor absolute leading-dimension "
+                   "mode (bit 52) requires sm_103a/sm_107a (fail-closed)");
     for (uint32_t cta = 0; cta < cta_group; ++cta) {
       const cta_half_t &half = halves[cta];
       std::vector<uint32_t> b_half(static_cast<size_t>(desc.k) * n_per_cta, 0);
@@ -1680,11 +1683,12 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
         static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
             10 +
         static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
-    if (compute_capability < 103)
-      tcgen05_fail("tcgen05.ld.red is sm_103f/sm_103a only and is not "
-                   "legal on sm_100a/sm_100f (fail-closed)");
+    if (compute_capability != 101 && compute_capability != 103 &&
+        compute_capability != 107 && compute_capability != 110)
+      tcgen05_fail("tcgen05.ld.red is legal only on sm_101f/sm_103f/sm_107f/"
+                   "sm_110f (not sm_100a or sm_120, fail-closed)");
   }
-  assert(pI->get_num_operands() >= 2);
+  assert(pI->get_num_operands() >= (red ? 3u : 2u));
 
   const operand_info &dst = pI->operand_lookup(0);
   const operand_info &addr = pI->operand_lookup(red ? 2 : 1);
@@ -1719,9 +1723,11 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
     if (type != F32_TYPE && type != U32_TYPE && type != S32_TYPE)
       tcgen05_fail("tcgen05.ld.red type must be .f32/.u32/.s32 "
                    "(fail-closed)");
+    const bool has_nan = tcgen05_has_option(pI, REDUX_NAN_OPTION) ||
+                         tcgen05_has_option(pI, NAN_OPTION) ||
+                         tcgen05_has_option(pI, NAN_PROP_OPTION);
     if (type != F32_TYPE &&
-        (tcgen05_has_option(pI, ABS_OPTION) ||
-         tcgen05_has_option(pI, NAN_OPTION)))
+        (tcgen05_has_option(pI, ABS_OPTION) || has_nan))
       tcgen05_fail("tcgen05.ld.red .abs/.NaN are .f32 only "
                    "(fail-closed)");
   }
@@ -1780,6 +1786,9 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
     uint32_t redval = 0;
     if (pI->get_type() == F32_TYPE) {
       const bool abs = tcgen05_has_option(pI, ABS_OPTION);
+      const bool has_nan = tcgen05_has_option(pI, REDUX_NAN_OPTION) ||
+                           tcgen05_has_option(pI, NAN_OPTION) ||
+                           tcgen05_has_option(pI, NAN_PROP_OPTION);
       bool any_nan = false;
       bool have = false;
       float acc = 0.0f;
@@ -1794,7 +1803,7 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
         if (!have) {
           acc = v;
           have = true;
-        } else if (v == acc) {
+        } else if (v == 0.0f && acc == 0.0f) {
           if (is_min) {
             if (signbit(v) || signbit(acc)) acc = -0.0f;
           } else {
@@ -1804,7 +1813,7 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
           acc = is_min ? (v < acc ? v : acc) : (v > acc ? v : acc);
         }
       }
-      if (!have || (any_nan && tcgen05_has_option(pI, NAN_OPTION)))
+      if (!have || (any_nan && has_nan))
         redval = 0x7fc00000u;
       else
         memcpy(&redval, &acc, sizeof(redval));

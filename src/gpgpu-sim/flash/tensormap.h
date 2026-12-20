@@ -79,7 +79,8 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
     uint32_t tensorDataType; // [112-115]
     uint32_t interleave;     // [116-119]
     uint32_t swizzle;        // [120-123]
-    uint32_t oobFill;        // [124-127]
+    uint32_t oobFill;        // [124-127]; bit 0 = OOB fill, bit 1 =
+                             // alloc_class_large (PTX 9.5), bits 2-3 zero
   } fields;
 
   // Helpers
@@ -179,7 +180,7 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
       return "unsupported tensor element type";
     if (fields.interleave > TMA_INTERLEAVE_32B)
       return "invalid interleave layout";
-    if (fields.oobFill > TMA_OOB_NAN)
+    if ((fields.oobFill & ~2u) > TMA_OOB_NAN)
       return "invalid out-of-bounds fill mode";
     const uint32_t dims = num_dims();
     if (fields.interleave != TMA_INTERLEAVE_NONE && dims < 3)
@@ -212,7 +213,7 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
       // rules such as .b4x16_p64 store rejection live there).
       if (fields.interleave != TMA_INTERLEAVE_NONE)
         return "sub-byte element types do not support interleaved layout";
-      if (fields.oobFill == TMA_OOB_NAN)
+      if ((fields.oobFill & 1u) == TMA_OOB_NAN)
         return "OOB-NaN fill does not support sub-byte element types";
       if (fields.tensorDataType != TMA_DTYPE_B4X16 &&
           fields.boxDim[0] != 128)

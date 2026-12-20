@@ -2041,6 +2041,20 @@ void ptx_instruction::pre_decode() {
   set_bar_type();
   // Get register operands
   int n = 0, m = 0;
+  unsigned output = 0;
+  const bool is_tcgen05_ld_red =
+      (m_opcode == TCGEN05_LD_OP) &&
+      (std::find(m_options.begin(), m_options.end(), TCGEN05_LD_RED_OPTION) !=
+       m_options.end());
+  auto add_output = [&](unsigned reg, int arch) {
+    // Scoreboard consumers inspect the first outcount entries.
+    if (output < MAX_OUTPUT_VALUES)
+      out[output] = reg;
+    else
+      extra_out.push_back(reg);
+    if (output < MAX_REG_OPERANDS) arch_reg.dst[output] = arch;
+    ++output;
+  };
   auto add_input = [&](unsigned reg, int arch) {
     if (m < MAX_INPUT_VALUES)
       in[m] = reg;
@@ -2052,26 +2066,17 @@ void ptx_instruction::pre_decode() {
   ptx_instruction::const_iterator opr = op_iter_begin();
   for (; opr != op_iter_end(); opr++, n++) {  // process operands
     const operand_info &o = *opr;
-    if (has_dst && n == 0) {
+    if ((has_dst && n == 0) || (is_tcgen05_ld_red && n == 1)) {
       // Do not set the null register "_" as an architectural register
       if (o.is_reg() && !o.is_non_arch_reg()) {
-        out[0] = o.reg_num();
-        arch_reg.dst[0] = o.arch_reg_num();
+        add_output(o.reg_num(), o.arch_reg_num());
       } else if (o.is_vector()) {
         is_vectorin = 1;
         unsigned num_elem = o.get_vect_nelem();
-        unsigned output = 0;
         for (unsigned i = 0; i < num_elem; ++i) {
           const symbol *component = o.vec_symbol_or_null(i);
           if (component == NULL || component->is_non_arch_reg()) continue;
-          // Scoreboard consumers inspect the first outcount entries.
-          if (output < MAX_OUTPUT_VALUES)
-            out[output] = component->reg_num();
-          else
-            extra_out.push_back(component->reg_num());
-          if (output < MAX_REG_OPERANDS)
-            arch_reg.dst[output] = component->arch_reg_num();
-          ++output;
+          add_output(component->reg_num(), component->arch_reg_num());
         }
       }
     } else {

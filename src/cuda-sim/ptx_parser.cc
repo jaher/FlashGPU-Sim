@@ -674,6 +674,7 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == CLC_QUERY_IS_CANCELED_OP) ||
             (g_opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
             (g_opcode == DP4A_OP) || (g_opcode == DP2A_OP) ||
+            (g_opcode == LDMATRIX_OP) ||
             (g_opcode == VABSDIFF_OP) || (g_opcode == VADD_OP) ||
             (g_opcode == VMAD_OP) || (g_opcode == VMAX_OP) ||
             (g_opcode == VMIN_OP) || (g_opcode == VSET_OP) ||
@@ -747,6 +748,16 @@ void ptx_recognizer::add_double_operand(const char *d1, const char *d2) {
   const symbol *s2 = g_current_symbol_table->lookup(d2);
   parse_assert(s1 != NULL && s2 != NULL, "component(s) missing declarations.");
   g_operands.push_back(operand_info(s1, s2, gpgpu_ctx));
+}
+
+void ptx_recognizer::add_triple_operand(const char *d1, const char *d2,
+                                        const char *d3) {
+  const symbol *s1 = g_current_symbol_table->lookup(d1);
+  const symbol *s2 = g_current_symbol_table->lookup(d2);
+  const symbol *s3 = g_current_symbol_table->lookup(d3);
+  parse_assert(s1 != NULL && s2 != NULL && s3 != NULL,
+               "component(s) missing declarations.");
+  g_operands.push_back(operand_info(s1, s2, s3, gpgpu_ctx));
 }
 
 void ptx_recognizer::add_1vector_operand(const char *d1) {

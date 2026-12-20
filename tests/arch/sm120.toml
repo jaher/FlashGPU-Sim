@@ -34,6 +34,12 @@ sources = [
   "core/ptx_istypep_test.cc",
   "core/ptx_movmatrix_test.cc",
   "core/ptx_bar_warp_test.cc",
+  "core/ptx_small_modifiers_test.cc",
+  "core/ptx_packed_types_test.cc",
+  "core/ptx_ldmatrix_wide_test.cc",
+  "core/ptx_tensormap_alloc_test.cc",
+  "core/ptx_fabric_mbarrier_test.cc",
+  "core/ptx_multimem_async_test.cc",
   "core/ptx_tcgen05_kind_bf16_test.cc",
   # Host-side simulator component tests.
   "unit/bulk_group_test.cc",

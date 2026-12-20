@@ -431,6 +431,38 @@ TEST(Tcgen05Mxf4K96Test, ComputeChunkBoundaries) {
                    1, TCGEN05_MMA_KIND_MXF4NVF4,
                    TCGEN05_SCALE_QUALIFIER_VEC_4X, 103),
                "scale_vec");
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(8, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_2X, 107),
+               "scale_vec");
+  // Dense K=96 with cta_group::2 requires M=256 (PTX Table 48); M=128 fails closed.
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(16, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   2, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_BLOCK32, 103),
+               "M=256");
+  // .kind::i8 is legal on sm_100a/sm_101a/sm_110a and fails closed on
+  // sm_103a/sm_107a/sm_120 directly in descriptor decode.
+  const uint32_t i8_desc =
+      narrow_idesc(128, 16, TCGEN05_I8_FORMAT_S8, TCGEN05_I8_FORMAT_S8, 2);
+  EXPECT_EQ(tcgen05_decode_narrow_mma_descriptor(
+                i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, 100)
+                .kind,
+            TCGEN05_MMA_KIND_I8);
+  EXPECT_EQ(tcgen05_decode_narrow_mma_descriptor(
+                i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, 110)
+                .kind,
+            TCGEN05_MMA_KIND_I8);
+  for (unsigned cc : {103u, 107u, 120u}) {
+    EXPECT_DEATH(tcgen05_decode_narrow_mma_descriptor(
+                     i8_desc, 1, TCGEN05_MMA_KIND_I8, false, false, cc),
+                 "kind::i8");
+  }
 }
 
 TEST(Tcgen05ScaleTmemTest, K96SpillLayout) {
@@ -620,4 +652,43 @@ TEST(Tcgen05TmemATest, UnpackNarrowWords) {
   EXPECT_EQ(f8_values[1], 1u);
   EXPECT_EQ(f8_values[2], 2u);
   EXPECT_EQ(f8_values[3], 0xau);
+}
+
+TEST(Tcgen05AbsoluteLdoTest, K48BTwoChunkSplitAndRestrictions) {
+  // PTX 9.7.18.3.1.2 (sm_103a): K=48B split across two 128B-swizzled chunks.
+  // Case 1: start_address = 96 (32B in chunk 0), chunk1_addr = 1024 (16B in chunk 1).
+  tcgen05_shared_descriptor_t desc = {};
+  desc.start_address = 96;
+  desc.leading_dimension_byte_offset = 1024;
+  desc.stride_dimension_byte_offset = 1024;
+  desc.base_offset = 0;
+  desc.leading_dimension_absolute = true;
+  desc.swizzle_mode = 2; // 128B / 16B atomicity
+  // Row 0: swizzle XOR is 0.
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 0, 48), 96u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 16, 48), 112u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 32, 48), 1024u);
+  // Row 1: offset inside 128B line XORed with (1 << 4) = 16.
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 1, 0, 48),
+            (128u + 96u) ^ 16u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 1, 16, 48),
+            (128u + 112u) ^ 16u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 1, 32, 48),
+            (1024u + 128u) ^ 16u);
+  // Case 2: start_address = 112 (16B in chunk 0), chunk1_addr = 1024 (32B in chunk 1).
+  desc.start_address = 112;
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 0, 48), 112u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 16, 48), 1024u);
+  EXPECT_EQ(tcgen05_shared_k_major_chunk_address(desc, 0, 32, 48), 1040u);
+  // Restrictions: swizzle != 2, base_offset != 0, or row_bytes != 48 fail closed.
+  auto bad_swz = desc;
+  bad_swz.swizzle_mode = 4;
+  EXPECT_DEATH(tcgen05_shared_k_major_chunk_address(bad_swz, 0, 0, 48),
+               "128B swizzle");
+  auto bad_base = desc;
+  bad_base.base_offset = 1;
+  EXPECT_DEATH(tcgen05_shared_k_major_chunk_address(bad_base, 0, 0, 48),
+               "base_offset");
+  EXPECT_DEATH(tcgen05_shared_k_major_chunk_address(desc, 0, 0, 32),
+               "K=48B");
 }

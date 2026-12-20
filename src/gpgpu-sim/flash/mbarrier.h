@@ -16,6 +16,10 @@ namespace flash_gpgpu_sim {
 // local offset, compact mapa value, or generic mapa pointer.
 void complete_tx_for_red_async(ptx_thread_info *thread, uint64_t raw_addr,
                                uint32_t bytes);
+// Fabric completion: optionally record a payload report on the layout::v1
+// mbarrier, then complete_tx(count).  Report 0 leaves it unchanged.
+void fabric_complete_tx(ptx_thread_info *thread, uint64_t raw_addr,
+                        uint32_t count, uint8_t report);
 
 enum class mbarrier_recheck_action_t {
   KEEP_SLEEPING,
@@ -88,6 +92,12 @@ private:
     // the phase must not complete until a completing operation
     // (arrive / complete_tx) runs.
     bool m_completion_held = false;
+    // PTX 9.3 layout::v1: conditional phase advances only when the
+    // completed primary phase carried a zero payload report.
+    bool m_layout_v1 = false;
+    int m_conditional_phase = 0;
+    uint8_t m_report = 0;
+    uint8_t m_completed_report = 0;
     std::set<int> m_waiting_warps;
     std::vector<remote_waiter_t> m_remote_waiters;
   };
@@ -120,7 +130,19 @@ public:
   };
 
   void init(gpgpu_sim *gpu, const thread_index_t &thread_index, uint64_t addr,
-            int expected_count, bool initial_parity = false);
+            int expected_count, bool initial_parity = false,
+            bool layout_v1 = false);
+  bool check_layout(const thread_index_t &thread_index, uint64_t addr,
+                    bool layout_v1) const;
+  bool layout_v1(const thread_index_t &thread_index, uint64_t addr) const;
+  void set_report(const thread_index_t &thread_index, uint64_t addr,
+                  uint8_t report);
+  // phase_type query: conditional=false checks the primary phase and
+  // optionally returns the completed phase's report; conditional=true
+  // checks the conditional phase (parity form only).
+  bool test_wait_phase(gpgpu_sim *gpu, const thread_index_t &thread_index,
+                       uint64_t addr, int parity, bool conditional,
+                       uint8_t *report_out) const;
   void inval(gpgpu_sim *gpu, const thread_index_t &thread_index, uint64_t addr);
 
   /** Query the current phase without registering or changing barrier state. */

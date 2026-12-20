@@ -48,13 +48,18 @@ Current scope:
     clear), which exists only on sm_103a/sm_107a: it executes only
     when the simulated compute capability is 10.3/10.7 and is
     rejected with an explicit message on sm_100a (B200), never
-    silently accepted; the K=96 encoding is dense-only. At K=96
-    `.block32` consumes 3 scale factors per row and `.block16`
-    consumes 6, while `.scale_vec::2X`/`.scale_vec::4X` still consume
-    2/4 (48/24 K elements each); an omitted scale-vectorsize
-    qualifier defaults to `.block32`. SFA_ID/SFB_ID legality: any ID
-    for 1X/3X, 0 or 2 for 2X/6X, 0 for 4X, including the column-group
-    spill of the 3X/6X forms.
+    silently accepted; the K=96 encoding is dense-only (`cta_group::2`
+    requires M=256). At K=96 `.block32` consumes 3 scale factors per
+    row and `.block16` consumes 6; `.scale_vec::NX` qualifiers are
+    gated to `sm_100a` and rejected on `sm_103a`, and `.kind::i8` is
+    rejected on `sm_103a` (warp-level IMMA remains legal). An omitted
+    scale-vectorsize qualifier defaults to `.block32` (3X at K=96).
+    SFA_ID/SFB_ID legality: any ID for 1X/3X, 0 or 2 for 2X/6X, 0 for
+    4X, including the column-group spill of the 3X/6X forms. Shared
+    matrix descriptors also support `sm_103a` bit-52 absolute
+    leading-dimension byte addressing (`swizzle_mode == 2`,
+    `base_offset == 0`, K=48B two-chunk 128B swizzle), rejected on
+    earlier compute capabilities.
 - Sparsity metadata: 8 chunks/row for f16/tf32 in the
   selector-chosen TMEM column; 16 chunks/row for narrow/block-scaled
   kinds across two TMEM columns (selector assumed zero), with the

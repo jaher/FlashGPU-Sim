@@ -24,7 +24,7 @@ Toolkit or GPU feature and report a GoogleTest skip when unavailable.
 
 | Selector | Meaning |
 | --- | --- |
-| `--arch` | `sm90`, `sm100` or `sm120` |
+| `--arch` | `sm90`, `sm100`, `sm103` or `sm120` |
 | `--group` | Test family, such as `unit`, `integration`, `barrier`, `tma`, `mma`, `wgmma`, `fa2`, `fa3`, `microbench` or `trace`; availability depends on architecture |
 | `--profile` | Build/run profile within a test family |
 | `--mode` | Compile-time variant within a profile |
@@ -44,7 +44,7 @@ architecture manifest
 
 The public selectors are:
 
-- `--arch`: an architecture manifest, currently `sm90` or `sm120`;
+- `--arch`: an architecture manifest (`sm90`, `sm100`, `sm103` or `sm120`);
 - `--group`: the first directory component below `tests/src/`;
 - `--profile`: an optional build/run profile for a complex test group;
 - `--mode`: an optional compile-time variant inside a profile;

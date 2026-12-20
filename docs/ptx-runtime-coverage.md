@@ -129,6 +129,25 @@ Missing symbols at base (link fail-closed), implemented by #129:
 `cudaDeviceGet/SetSharedMemConfig`, `cudaMemcpy3D{,Async}`,
 `cudaMalloc3D`, `cudaMemset2DAsync`, `cudaMemset3D{,Async}`.
 
+## PTX modifier forms
+
+Implemented: `sin`/`cos.approx.2pi.ftz.f32` (input in cycles),
+`cvt.rna{.satfinite}.tf32.f32` (round to nearest, ties away from zero),
+`ld{.global}.type.proxy::readonly`, and
+`prefetch{.global}.L1::32B.valid_addr` (a hint; no architectural
+effect).  Misuses of these qualifiers fail closed at parse time.
+
+Packed integer/fixed-point types: `.s8x4`/`.u8x4` lane-wise
+`add`/`sub` (with `.sat` clamping), `min`/`max` (`.relu` on `.s8x4`)
+and `neg.s8x4`; `.s2f6x2` fixed-point `cvt` to/from `.f32` and
+`.bf16x2`, including `.relu` and `.scaled::n2::ue8m0`.  Other uses of
+these types fail closed at parse time.
+
+`ldmatrix` wide shapes: `.m8n16` with `.b8x16.b6x16_p32`,
+`.b8x16.b4x16_p64` and `.s8.s4` element expansion, and `.m16n16.trans`
+with `.b8` or the packed formats.  See
+`src/gpgpu-sim/flash/ld_st_matrix.md` for the fragment layout.
+
 ## Honest remaining gaps
 
 PTX:
@@ -164,3 +183,9 @@ Runtime/driver (missing, link fail-closed unless noted):
 - Non-null `cudaStreamSynchronize` is a no-op at base (fixed by #109);
   until it merges, host functions/callbacks are observed after
   `cudaDeviceSynchronize`.
+
+`tensormap.query.alloc_class_large` and the `.alloc_small`/`.alloc_large`/`.alloc_same` replace qualifiers (PTX 9.5) are modelled: the allocation class is stored in bit 1 of the descriptor oobFill word, a bare `global_address` replace resets it to small, `.alloc_same` preserves it, and the alloc-only replace forms set it without a value operand. The `.const`/`.param` query forms fail closed.
+
+Fabric (`fabric.submit{,.commit_group}`, `fabric.wait{.sync_restrict::read}`, deprecated `.sync_restrict::reads` as a no-op, `fabric.try_get/try_put/try_red/try_pullred/try_atom`) executes synchronously against explicitly registered endpoints (`fabric_register_endpoint`, global-memory member ranges); unknown endpoint, wrong unicast/multicast kind, and out-of-range accesses record a model-defined payload report on the layout::v1 mbarrier and move no data. Tensor fabric forms and `.acc::f16/.acc::f32` fail closed by name. `mbarrier.init.layout::v0/.layout::v1`, `mbarrier.check_layout`, and `.phase_type::primary/.phase_type::conditional` test/try_wait with report predicate/value are modelled; the conditional phase advances only when the completed primary phase report is zero.
+
+Multimem async/bulk and st.async/st.bulk: `multimem.cp.async.bulk` (incl. `.cp_mask`) and `multimem.cp.reduce.async.bulk` copy/reduce from shared into every multicast target synchronously (bulk group complete on commit); `multimem.st.async`/`multimem.red.async` require the release.{gpu,sys} forms (red: add only); `st.async` supports the shared::cluster mbarrier::complete_tx::bytes form (complete-tx = bytes stored) and the release global form; `st.bulk` zeroes shared (initval must be 0); `red.async.release.{gpu,sys}.add` global form; `.mmio` ld/st validated to sys-scope global forms and executed as ordinary accesses.
