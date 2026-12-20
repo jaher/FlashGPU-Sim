@@ -144,6 +144,7 @@
 #include "builtin_types.h"
 #include "driver_types.h"
 #include "cuda_api.h"
+#include "cuda_driver_compat.h"
 #if defined(__has_include)
 #if __has_include("cudaProfiler.h")
 #include "cudaProfiler.h"
@@ -369,7 +370,17 @@ void ptxinfo_data::ptxinfo_addinfo() {
   clear_ptxinfo();
 }
 
+extern "C" void flash_logs_append(int level, const char *message);
+
 void cuda_not_implemented(const char *func, unsigned line) {
+  {
+    char log_message[512];
+    snprintf(log_message, sizeof(log_message),
+             "CUDA API function \"%s()\" has not been implemented yet "
+             "[%s around line %u]",
+             func, __FILE__, line);
+    flash_logs_append(0, log_message);
+  }
   fflush(stdout);
   fflush(stderr);
   printf(
@@ -5749,9 +5760,25 @@ __host__ cudaError_t CUDARTAPI cudaMemset2D(void *mem, size_t pitch, int c,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (width == 0 || height == 0) {
+    return g_last_cudaError = cudaSuccess;
+  }
+  if (mem == NULL || pitch < width) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  // The simulator executes synchronously, so a pitched memset is a
+  // sequence of row memsets; bytes in [width, pitch) of each row are
+  // left untouched, as the API requires.
+  for (size_t row = 0; row < height; row++) {
+    cudaError_t error =
+        cudaMemsetInternal((char *)mem + row * pitch, c, width);
+    if (error != cudaSuccess) {
+      return error;
+    }
+  }
+  return g_last_cudaError = cudaSuccess;
 }
+
 
 /*******************************************************************************
  *                                                                              *
@@ -5993,20 +6020,161 @@ __host__ const char *cudaGetErrorName(cudaError_t error) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return NULL;
+  // Names match the cudaError_t enumerators in driver_types.h.  The
+  // numeric cases keep this working with vendored headers that
+  // predate some enumerators.
+  switch ((int)error) {
+    case 0: return "cudaSuccess";
+    case 1: return "cudaErrorInvalidValue";
+    case 2: return "cudaErrorMemoryAllocation";
+    case 3: return "cudaErrorInitializationError";
+    case 4: return "cudaErrorCudartUnloading";
+    case 5: return "cudaErrorProfilerDisabled";
+    case 6: return "cudaErrorProfilerNotInitialized";
+    case 7: return "cudaErrorProfilerAlreadyStarted";
+    case 8: return "cudaErrorProfilerAlreadyStopped";
+    case 9: return "cudaErrorInvalidConfiguration";
+    case 12: return "cudaErrorInvalidPitchValue";
+    case 13: return "cudaErrorInvalidSymbol";
+    case 16: return "cudaErrorInvalidHostPointer";
+    case 17: return "cudaErrorInvalidDevicePointer";
+    case 18: return "cudaErrorInvalidTexture";
+    case 19: return "cudaErrorInvalidTextureBinding";
+    case 20: return "cudaErrorInvalidChannelDescriptor";
+    case 21: return "cudaErrorInvalidMemcpyDirection";
+    case 22: return "cudaErrorAddressOfConstant";
+    case 23: return "cudaErrorTextureFetchFailed";
+    case 24: return "cudaErrorTextureNotBound";
+    case 25: return "cudaErrorSynchronizationError";
+    case 26: return "cudaErrorInvalidFilterSetting";
+    case 27: return "cudaErrorInvalidNormSetting";
+    case 28: return "cudaErrorMixedDeviceExecution";
+    case 31: return "cudaErrorNotYetImplemented";
+    case 32: return "cudaErrorMemoryValueTooLarge";
+    case 34: return "cudaErrorStubLibrary";
+    case 35: return "cudaErrorInsufficientDriver";
+    case 36: return "cudaErrorCallRequiresNewerDriver";
+    case 37: return "cudaErrorInvalidSurface";
+    case 43: return "cudaErrorDuplicateVariableName";
+    case 44: return "cudaErrorDuplicateTextureName";
+    case 45: return "cudaErrorDuplicateSurfaceName";
+    case 46: return "cudaErrorDevicesUnavailable";
+    case 49: return "cudaErrorIncompatibleDriverContext";
+    case 52: return "cudaErrorMissingConfiguration";
+    case 53: return "cudaErrorPriorLaunchFailure";
+    case 65: return "cudaErrorLaunchMaxDepthExceeded";
+    case 66: return "cudaErrorLaunchFileScopedTex";
+    case 67: return "cudaErrorLaunchFileScopedSurf";
+    case 68: return "cudaErrorSyncDepthExceeded";
+    case 69: return "cudaErrorLaunchPendingCountExceeded";
+    case 98: return "cudaErrorInvalidDeviceFunction";
+    case 100: return "cudaErrorNoDevice";
+    case 101: return "cudaErrorInvalidDevice";
+    case 102: return "cudaErrorDeviceNotLicensed";
+    case 103: return "cudaErrorSoftwareValidityNotEstablished";
+    case 127: return "cudaErrorStartupFailure";
+    case 200: return "cudaErrorInvalidKernelImage";
+    case 201: return "cudaErrorDeviceUninitialized";
+    case 205: return "cudaErrorMapBufferObjectFailed";
+    case 206: return "cudaErrorUnmapBufferObjectFailed";
+    case 207: return "cudaErrorArrayIsMapped";
+    case 208: return "cudaErrorAlreadyMapped";
+    case 209: return "cudaErrorNoKernelImageForDevice";
+    case 210: return "cudaErrorAlreadyAcquired";
+    case 211: return "cudaErrorNotMapped";
+    case 212: return "cudaErrorNotMappedAsArray";
+    case 213: return "cudaErrorNotMappedAsPointer";
+    case 214: return "cudaErrorECCUncorrectable";
+    case 215: return "cudaErrorUnsupportedLimit";
+    case 216: return "cudaErrorDeviceAlreadyInUse";
+    case 217: return "cudaErrorPeerAccessUnsupported";
+    case 218: return "cudaErrorInvalidPtx";
+    case 219: return "cudaErrorInvalidGraphicsContext";
+    case 220: return "cudaErrorNvlinkUncorrectable";
+    case 221: return "cudaErrorJitCompilerNotFound";
+    case 222: return "cudaErrorUnsupportedPtxVersion";
+    case 223: return "cudaErrorJitCompilationDisabled";
+    case 224: return "cudaErrorUnsupportedExecAffinity";
+    case 225: return "cudaErrorUnsupportedDevSideSync";
+    case 226: return "cudaErrorContained";
+    case 300: return "cudaErrorInvalidSource";
+    case 301: return "cudaErrorFileNotFound";
+    case 302: return "cudaErrorSharedObjectSymbolNotFound";
+    case 303: return "cudaErrorSharedObjectInitFailed";
+    case 304: return "cudaErrorOperatingSystem";
+    case 400: return "cudaErrorInvalidResourceHandle";
+    case 401: return "cudaErrorIllegalState";
+    case 402: return "cudaErrorLossyQuery";
+    case 500: return "cudaErrorSymbolNotFound";
+    case 600: return "cudaErrorNotReady";
+    case 700: return "cudaErrorIllegalAddress";
+    case 701: return "cudaErrorLaunchOutOfResources";
+    case 702: return "cudaErrorLaunchTimeout";
+    case 703: return "cudaErrorLaunchIncompatibleTexturing";
+    case 704: return "cudaErrorPeerAccessAlreadyEnabled";
+    case 705: return "cudaErrorPeerAccessNotEnabled";
+    case 708: return "cudaErrorSetOnActiveProcess";
+    case 709: return "cudaErrorContextIsDestroyed";
+    case 710: return "cudaErrorAssert";
+    case 711: return "cudaErrorTooManyPeers";
+    case 712: return "cudaErrorHostMemoryAlreadyRegistered";
+    case 713: return "cudaErrorHostMemoryNotRegistered";
+    case 714: return "cudaErrorHardwareStackError";
+    case 715: return "cudaErrorIllegalInstruction";
+    case 716: return "cudaErrorMisalignedAddress";
+    case 717: return "cudaErrorInvalidAddressSpace";
+    case 718: return "cudaErrorInvalidPc";
+    case 719: return "cudaErrorLaunchFailure";
+    case 720: return "cudaErrorCooperativeLaunchTooLarge";
+    case 721: return "cudaErrorTensorMemoryLeak";
+    case 800: return "cudaErrorNotPermitted";
+    case 801: return "cudaErrorNotSupported";
+    case 802: return "cudaErrorSystemNotReady";
+    case 803: return "cudaErrorSystemDriverMismatch";
+    case 804: return "cudaErrorCompatNotSupportedOnDevice";
+    case 805: return "cudaErrorMpsConnectionFailed";
+    case 806: return "cudaErrorMpsRpcFailure";
+    case 807: return "cudaErrorMpsServerNotReady";
+    case 808: return "cudaErrorMpsMaxClientsReached";
+    case 809: return "cudaErrorMpsMaxConnectionsReached";
+    case 810: return "cudaErrorMpsClientTerminated";
+    case 811: return "cudaErrorCdpNotSupported";
+    case 812: return "cudaErrorCdpVersionMismatch";
+    case 900: return "cudaErrorStreamCaptureUnsupported";
+    case 901: return "cudaErrorStreamCaptureInvalidated";
+    case 902: return "cudaErrorStreamCaptureMerge";
+    case 903: return "cudaErrorStreamCaptureUnmatched";
+    case 904: return "cudaErrorStreamCaptureUnjoined";
+    case 905: return "cudaErrorStreamCaptureIsolation";
+    case 906: return "cudaErrorStreamCaptureImplicit";
+    case 907: return "cudaErrorCapturedEvent";
+    case 908: return "cudaErrorStreamCaptureWrongThread";
+    case 909: return "cudaErrorTimeout";
+    case 910: return "cudaErrorGraphExecUpdateFailure";
+    case 911: return "cudaErrorExternalDevice";
+    case 912: return "cudaErrorInvalidClusterSize";
+    case 913: return "cudaErrorFunctionNotLoaded";
+    case 914: return "cudaErrorInvalidResourceType";
+    case 915: return "cudaErrorInvalidResourceConfiguration";
+    case 999: return "cudaErrorUnknown";
+    case 10000: return "cudaErrorApiFailureBase";
+    default:
+      return "cudaErrorUnknown";
+  }
 }
 
 __host__ const char *CUDARTAPI cudaGetErrorString(cudaError_t error) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  if (g_last_cudaError == cudaSuccess) return "no error";
+  if (error == cudaSuccess) return "no error";
+  // The string describes the argument, not the thread's last error.
+  const char *name = cudaGetErrorName(error);
   char buf[1024];
-  snprintf(buf, 1024, "<<GPGPU-Sim PTX: there was an error (code = %d)>>",
-           g_last_cudaError);
+  snprintf(buf, 1024, "%s (code = %d)", name, (int)error);
   return strdup(buf);
 }
+
 
 // SST specific cuda apis
 __host__ cudaError_t CUDARTAPI cudaSetupArgumentSST(uint64_t arg,
@@ -7444,14 +7612,38 @@ cudaPointerGetAttributes(cudaPointerAttributes *attributes, const void *ptr) {
   return g_last_cudaError = cudaSuccess;
 }
 
+namespace {
+// Peer access between distinct simulated devices is not modelled:
+// the simulator presents the configured device chain, and direct
+// peer mappings between its members do not exist.  Queries therefore
+// report "cannot access" for every valid distinct pair, and enabling
+// peer access fails with cudaErrorPeerAccessUnsupported instead of
+// silently pretending a mapping was created.
+bool flash_valid_device(int device) {
+  int count = 0;
+  if (cudaGetDeviceCountInternal(&count) != cudaSuccess) return false;
+  return device >= 0 && device < count;
+}
+std::set<int> &flash_valid_devices() {
+  static std::set<int> devices;
+  return devices;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI cudaDeviceCanAccessPeer(int *canAccessPeer,
                                                        int device,
                                                        int peerDevice) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (canAccessPeer == NULL) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (!flash_valid_device(device) || !flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  *canAccessPeer = 0;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaDeviceEnablePeerAccess(int peerDevice,
@@ -7459,17 +7651,62 @@ __host__ cudaError_t CUDARTAPI cudaDeviceEnablePeerAccess(int peerDevice,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (flags != 0) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (!flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (peerDevice == current) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  return g_last_cudaError = cudaErrorPeerAccessUnsupported;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceDisablePeerAccess(int peerDevice) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (peerDevice == current) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  // Peer access can never have been enabled (see above).
+  return g_last_cudaError = cudaErrorPeerAccessNotEnabled;
 }
 
 cudaError_t CUDARTAPI cudaSetValidDevices(int *device_arr, int len) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (device_arr == NULL || len <= 0) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  for (int i = 0; i < len; i++) {
+    if (!flash_valid_device(device_arr[i])) {
+      return g_last_cudaError = cudaErrorInvalidDevice;
+    }
+  }
+  flash_valid_devices().clear();
+  for (int i = 0; i < len; i++) {
+    flash_valid_devices().insert(device_arr[i]);
+  }
+  // If the active device is not in the valid set, the runtime picks
+  // the first valid device; mirror that.
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (flash_valid_devices().count(current) == 0) {
+    return cudaSetDeviceInternal(device_arr[0]);
+  }
+  return g_last_cudaError = cudaSuccess;
 }
+
 
 cudaError_t CUDARTAPI cudaSetDeviceFlags(int flags) {
   if (g_debug_execution >= 3) {
@@ -8954,7 +9191,9 @@ CUresult CUDAAPI cuDeviceGetProperties(CUdevprop *prop, CUdevice dev) {
   prop->SIMDWidth = p->warpSize;
   prop->memPitch = (int)p->memPitch;
   prop->regsPerBlock = p->regsPerBlock;
+#if (CUDART_VERSION < 13000)
   prop->clockRate = p->clockRate;
+#endif
   prop->textureAlign = (int)p->textureAlignment;
   return CUDA_SUCCESS;
 }
@@ -13139,6 +13378,7 @@ extern "C" CUresult CUDAAPI cuLaunchCooperativeKernel(
     unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
     unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
     void **kernelParams) {
+  if (f == NULL) return CUDA_ERROR_INVALID_HANDLE;
   return cuLaunchKernelInternal(f, gridDimX, gridDimY, gridDimZ, blockDimX,
                                 blockDimY, blockDimZ, sharedMemBytes, hStream,
                                 kernelParams, nullptr);
@@ -13146,8 +13386,19 @@ extern "C" CUresult CUDAAPI cuLaunchCooperativeKernel(
 extern "C" CUresult CUDAAPI cuLaunchCooperativeKernelMultiDevice(
     CUDA_LAUNCH_PARAMS *launchParamsList, unsigned int numDevices,
     unsigned int flags) {
-  (void)launchParamsList; (void)numDevices; (void)flags;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  // Single simulated device: a one-element list launches exactly like
+  // cuLaunchCooperativeKernel; several devices fail closed rather
+  // than launching on one and silently dropping the rest.
+  if (launchParamsList == NULL || numDevices == 0 || flags != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (numDevices != 1) return CUDA_ERROR_NOT_SUPPORTED;
+  const CUDA_LAUNCH_PARAMS &params = launchParamsList[0];
+  if (params.function == NULL) return CUDA_ERROR_INVALID_HANDLE;
+  return cuLaunchKernelInternal(params.function, params.gridDimX,
+                                params.gridDimY, params.gridDimZ,
+                                params.blockDimX, params.blockDimY,
+                                params.blockDimZ, params.sharedMemBytes,
+                                params.hStream, params.kernelParams, nullptr);
 }
 extern "C" CUresult CUDAAPI cuLaunchHostFunc(CUstream hStream, CUhostFn fn,
                                              void *userData) {
@@ -14422,3 +14673,11 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 }
 
 }  // extern "C"
+#include "cuda_device_exec_remainder.inc"
+#include "cuda_memory_batch_remainder.inc"
+#include "cuda_graph_stream_graphics_remainder.inc"
+#include "cuda_logs.inc"
+#include "cu_coredump.inc"
+#include "cuda_array_sparse.inc"
+#include "cuda_external.inc"
+#include "cuda_mempool_remainder.inc"

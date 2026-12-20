@@ -707,7 +707,10 @@ ptx_reg_t ptx_thread_info::get_operand_value(const operand_info &op,
         // Check if this is a 64-bit special register (e.g., %clock64).
         int builtin_id = op.get_int();
         if ((builtin_id & 0xFFFF) == CLOCK64_REG ||
-            (builtin_id & 0xFFFF) == GLOBALTIMER_REG) {
+            (builtin_id & 0xFFFF) == GLOBALTIMER_REG ||
+            (builtin_id & 0xFFFF) == PM64_REG ||
+            (builtin_id & 0xFFFF) == CURRENT_GRAPH_EXEC_REG ||
+            (builtin_id & 0xFFFF) == PERCTA_MEMORY_OFFSET_REG) {
           result.u64 = get_builtin_u64(builtin_id, op.get_addr_offset());
         } else {
           result.u32 = get_builtin(builtin_id, op.get_addr_offset());
@@ -1295,6 +1298,56 @@ void ptx_thread_info::set_wmma_vector_operand_values(
 
 #define MY_EXCH(a, b) b
 
+void alloca_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // alloca.type ptr, size{, immAlign}: dynamic stack allocation in
+  // local space. The result is a frame-relative local offset usable
+  // directly as an ld.local/st.local address.
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      (pI->get_num_operands() != 2 && pI->get_num_operands() != 3)) {
+    printf("Execution error: alloca requires .u32/.u64 and 2-3 operands\n");
+    assert(0);
+  }
+  ptx_reg_t size =
+      thread->get_operand_value(pI->src1(), pI->dst(), i_type, thread, 1);
+  unsigned align = 1;
+  if (pI->get_num_operands() == 3) {
+    if (!pI->src2().is_literal()) {
+      printf("Execution error: alloca alignment must be an immediate\n");
+      assert(0);
+    }
+    align = static_cast<unsigned>(pI->src2().get_literal_value().u64);
+  }
+  ptx_reg_t d;
+  d.u64 = thread->alloca_local(size.u64, align);
+  thread->set_operand_value(pI->dst(), d, i_type, thread, pI);
+}
+
+void stacksave_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      pI->get_num_operands() != 1) {
+    printf("Execution error: stacksave requires .u32/.u64 and 1 operand\n");
+    assert(0);
+  }
+  ptx_reg_t d;
+  d.u64 = thread->stacksave_local();
+  thread->set_operand_value(pI->dst(), d, i_type, thread, pI);
+}
+
+void stackrestore_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      pI->get_num_operands() != 1) {
+    printf(
+        "Execution error: stackrestore requires .u32/.u64 and 1 operand\n");
+    assert(0);
+  }
+  ptx_reg_t saved =
+      thread->get_operand_value(pI->dst(), pI->dst(), i_type, thread, 1);
+  thread->stackrestore_local(static_cast<unsigned>(saved.u64));
+}
+
 void abs_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();
@@ -1434,6 +1487,33 @@ void addp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI, overflow, carry);
 }
 
+namespace {
+// Packed .u16x2/.s16x2 arithmetic operates on the two 16-bit lanes of a
+// .b32 register independently: no carry, borrow, or comparison crosses
+// the lane boundary.
+unsigned packed16x2_add(unsigned a, unsigned b) {
+  unsigned lo = ((a & 0xFFFFu) + (b & 0xFFFFu)) & 0xFFFFu;
+  unsigned hi = (((a >> 16) & 0xFFFFu) + ((b >> 16) & 0xFFFFu)) & 0xFFFFu;
+  return (hi << 16) | lo;
+}
+unsigned packed16x2_minmax(unsigned a, unsigned b, bool is_signed,
+                           bool is_max, bool relu) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 2; lane++) {
+    int av = static_cast<int>((a >> (16 * lane)) & 0xFFFFu);
+    int bv = static_cast<int>((b >> (16 * lane)) & 0xFFFFu);
+    if (is_signed) {
+      if (av & 0x8000) av -= 0x10000;
+      if (bv & 0x8000) bv -= 0x10000;
+    }
+    int r = is_max ? (av > bv ? av : bv) : (av < bv ? av : bv);
+    if (relu && r < 0) r = 0;
+    result |= (static_cast<unsigned>(r) & 0xFFFFu) << (16 * lane);
+  }
+  return result;
+}
+}  // namespace
+
 void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t src1_data, src2_data, data;
   int overflow = 0;
@@ -1507,6 +1587,10 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           f32_from_bf16_bits(static_cast<uint16_t>(src1_data.u64)) +
               f32_from_bf16_bits(static_cast<uint16_t>(src2_data.u64)),
           pI->saturation_mode() != 0, rounding_mode);
+      break;
+    case U16X2_TYPE:
+    case S16X2_TYPE:
+      data.u32 = packed16x2_add(src1_data.u32, src2_data.u32);
       break;
     case F16X2_TYPE: {
       bool ftz = false;
@@ -2257,6 +2341,40 @@ std::pair<unsigned, unsigned> ptx_thread_info::cta_barrier_operands(
   if (inst.get_num_operands() == 1) return {barrier, (unsigned)-1};
   const auto &count = inst.src1();
   return {barrier, get_operand_value(count, count, U32_TYPE, this, 1).u32};
+}
+
+unsigned ptx_thread_info::bar_warp_mask(const ptx_instruction &inst) {
+  const auto &mask = inst.dst();
+  return get_operand_value(mask, mask, U32_TYPE, this, 1).u32;
+}
+
+void bar_warp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // bar.warp.sync membermask: warp-local synchronization. The SIMT stack
+  // (simt_stack::reconverge_barrier) holds every lane in membermask at the
+  // instruction until all non-exited member lanes have arrived with the
+  // same membermask, so by the time a lane executes this handler the
+  // participating lanes are reconverged and prior memory accesses by those
+  // lanes are visible. This handler only validates the form; executing
+  // with the executing lane outside membermask is undefined in PTX, so it
+  // fails closed instead of silently passing as the old NOP mapping did.
+  if (pI->barrier_op() != SYNC_OPTION || pI->get_num_operands() != 1) {
+    fprintf(stderr,
+            "bar.warp: only bar.warp.sync with one membermask operand is "
+            "supported\n");
+    abort();
+  }
+  const unsigned mask = thread->bar_warp_mask(*pI);
+  const unsigned warp_size =
+      thread->get_core() ? thread->get_core()->get_warp_size() : 32;
+  const unsigned lane = thread->get_hw_tid() % warp_size;
+  if ((warp_size < 32 && (mask >> warp_size) != 0) ||
+      !(mask & (1u << lane))) {
+    fprintf(stderr,
+            "bar.warp.sync: executing lane %u is not in membermask "
+            "0x%08x\n",
+            lane, mask);
+    abort();
+  }
 }
 
 void bar_impl(const ptx_instruction *pIin, ptx_thread_info *thread) {
@@ -3098,6 +3216,29 @@ void call_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_graphSetConditional(
         pI, thread, target_func);
     return;
+  } else if (fname == "cudaCGGetIntrinsicHandle" ||
+             fname == "cudaCGSynchronize" ||
+             fname == "cudaCGSynchronizeGrid" || fname == "cudaCGGetSize" ||
+             fname == "cudaCGGetRank" ||
+             fname == "cudaGraphKernelNodeSetEnabled" ||
+             fname == "cudaGraphKernelNodeSetGridDim" ||
+             fname == "cudaGraphKernelNodeSetParam" ||
+             fname == "cudaGraphKernelNodeUpdatesApply" ||
+             fname == "__cudaCDP2GetParameterBuffer" ||
+             fname == "cudaGetParameterBuffer" ||
+             fname == "__cudaCDP2LaunchDevice_ptsz" ||
+             fname == "__cudaCDP2LaunchDevice" ||
+             fname == "cudaLaunchDevice") {
+    // Device-runtime remainder: cooperative-groups intrinsics,
+    // device-side graph kernel-node updates, and the CDP2
+    // parameter-buffer/launch spellings behind cudaGetParameterBuffer
+    // and cudaLaunchDevice.  cudaGetCurrentGraphExec,
+    // cudaGridDependencySynchronize and
+    // cudaTriggerProgrammaticLaunchCompletion compile to PTX
+    // (%current_graph_exec / griddepcontrol), not calls.
+    target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_device_remainder(
+        pI, thread, target_func);
+    return;
   }
 #endif
 
@@ -3151,6 +3292,35 @@ void callp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->callstack_push_plus(callee_pc + pI->inst_size(), callee_rpc,
                               return_var_src, return_var_dst, call_uid_next++);
   thread->set_npc(target_pc);
+}
+
+void clmad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // clmad.mode.u64 d, a, b, c: carryless (GF(2)) multiply-add. The
+  // 128-bit carryless product of a and b XORs b shifted left by i for
+  // every set bit i of a; .lo/.hi selects one 64-bit half of that
+  // product, which is then XORed with the accumulator c.
+  const operand_info &dst = pI->dst();
+  unsigned i_type = pI->get_type();
+  if (i_type != U64_TYPE || pI->get_num_operands() != 4 ||
+      pI->is_lo() == pI->is_hi()) {
+    printf("Execution error: clmad requires .lo or .hi with .u64 type\n");
+    assert(0);
+  }
+  ptx_reg_t a = thread->get_operand_value(pI->src1(), dst, i_type, thread, 1);
+  ptx_reg_t b = thread->get_operand_value(pI->src2(), dst, i_type, thread, 1);
+  ptx_reg_t c = thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
+
+  unsigned __int128 product = 0;
+  for (unsigned i = 0; i < 64; i++) {
+    if ((a.u64 >> i) & 1ULL) {
+      product ^= static_cast<unsigned __int128>(b.u64) << i;
+    }
+  }
+  ptx_reg_t d;
+  d.u64 = (pI->is_hi() ? static_cast<unsigned long long>(product >> 64)
+                        : static_cast<unsigned long long>(product)) ^
+          c.u64;
+  thread->set_operand_value(dst, d, i_type, thread, pI);
 }
 
 void clz_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4775,16 +4945,19 @@ void isspacep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   switch (space.get_type()) {
     case shared_space:
       t = isspace_shared(smid, addr);
+      break;
     case local_space:
       t = isspace_local(smid, hwtid, addr);
+      break;
     case global_space:
       t = isspace_global(addr);
+      break;
     default:
       abort();
   }
 
   ptx_reg_t p;
-  p.pred = t ? 1 : 0;
+  p.pred = t ? 0 : 1;  // predicate registers store true as 0
 
   thread->set_reg(dst.get_symbol(), p);
 }
@@ -6252,6 +6425,12 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
     case U16_TYPE:
       d.u16 = maximum ? MY_MAX_I(a.u16, b.u16) : MY_MIN_I(a.u16, b.u16);
       break;
+    case U16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, false, maximum, false);
+      break;
+    case S16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, true, maximum, pI->relu_mode());
+      break;
     case U32_TYPE:
       d.u32 = maximum ? MY_MAX_I(a.u32, b.u32) : MY_MIN_I(a.u32, b.u32);
       break;
@@ -6369,8 +6548,7 @@ void lop3_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     if ((lut >> idx) & 1u) {
       d |= ((idx & 4u) ? a : ~a) & ((idx & 2u) ? b : ~b) &
            ((idx & 1u) ? c : ~c);
-    }
-  }
+    }  }
 
   if (num_operands == 5) {
     ptx_reg_t data;
@@ -7199,6 +7377,62 @@ void popc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
+void istypep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // istypep.type p, a: true iff a points to an opaque variable of the
+  // given type (.texref/.samplerref/.surfref).
+  const operand_info &dst = pI->dst();
+  const operand_info &src1 = pI->src1();
+  unsigned i_type = pI->get_type();
+  if (i_type != TEXREF_TYPE && i_type != SAMPLERREF_TYPE &&
+      i_type != SURFREF_TYPE) {
+    printf("Execution error: istypep requires .texref/.samplerref/.surfref\n");
+    assert(0);
+  }
+  const symbol *sym = nullptr;
+  if (src1.is_reg()) {
+    addr_t addr = thread->get_reg(src1.get_symbol()).u64;
+    if (thread->get_symbol_table())
+      sym = thread->get_symbol_table()->lookup_by_addr(addr);
+  } else if (src1.get_symbol()) {
+    sym = src1.get_symbol();
+  }
+  bool t = false;
+  if (sym && sym->type()) {
+    const type_info_key &key = sym->type()->get_key();
+    t = key.scalar_type() == static_cast<int>(i_type) ||
+        (i_type == TEXREF_TYPE && key.is_tex()) ||
+        (i_type == SURFREF_TYPE &&
+         key.get_memory_space().get_type() == surf_space);
+  }
+  ptx_reg_t p;
+  p.pred = t ? 0 : 1;  // predicate registers store true as 0
+  thread->set_reg(dst.get_symbol(), p);
+}
+
+void applypriority_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // applypriority{.global}.L2::evict_normal [a], size: cache eviction
+  // priority hint for the 128-byte line at a. Functionally a no-op,
+  // like prefetch; unsupported forms fail closed.
+  bool evict_normal = false;
+  for (int option : pI->get_options()) {
+    if (option == EVICT_NORMAL_OPTION) evict_normal = true;
+  }
+  if (!evict_normal || pI->get_num_operands() != 2 ||
+      !pI->src1().is_literal() ||
+      pI->src1().get_literal_value().u64 != 128) {
+    printf(
+        "Execution error: applypriority requires .L2::evict_normal with "
+        "size 128\n");
+    assert(0);
+  }
+  ptx_reg_t addr =
+      thread->get_operand_value(pI->dst(), pI->dst(), B64_TYPE, thread, 1);
+  if (addr.u64 % 128 != 0) {
+    printf("Execution error: applypriority address must be 128B aligned\n");
+    assert(0);
+  }
+}
+
 void prefetch_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // Functional no-op. Prefetch instructions are cache hints; the simulator
   // handles the actual data movement through the load/store/TMA instructions.
@@ -8309,6 +8543,75 @@ void redux_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   data.u64 = 0;
   data.u32 = result;
   thread->set_operand_value(pI->dst(), data, i_type, thread, pI);
+}
+
+void movmatrix_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  // movmatrix.sync.aligned.m8n8.trans.b16 d, a
+  // Warp-collective transpose of an 8x8 matrix of .b16 elements.
+  // Lane L holds row L/4, columns 2*(L%4) (low half) and 2*(L%4)+1
+  // (high half) of the source; after the transpose lane L holds
+  // column L/4, rows 2*(L%4) (low) and 2*(L%4)+1 (high).
+  bool sync = false, aligned = false, m8n8 = false, trans = false;
+  for (int option : pI->get_options()) {
+    if (option == SYNC_OPTION) sync = true;
+    if (option == ALIGNED_OPTION) aligned = true;
+    if (option == M8N8_OPTION) m8n8 = true;
+    if (option == TRANS_OPTION) trans = true;
+  }
+  if (!sync || !aligned || !m8n8 || !trans || pI->get_type() != B16_TYPE ||
+      pI->get_num_operands() != 2) {
+    printf(
+        "Execution error: only movmatrix.sync.aligned.m8n8.trans.b16 is "
+        "supported\n");
+    assert(0);
+  }
+  unsigned warp_size = core->get_warp_size();
+  if (warp_size != 32) {
+    printf("Execution error: movmatrix requires a 32-lane warp\n");
+    assert(0);
+  }
+  int tid;
+  if (core->get_gpu()->is_functional_sim())
+    tid = inst.warp_id_func() * warp_size;
+  else
+    tid = inst.warp_id() * warp_size;
+
+  // Snapshot every lane's source before any lane writes the possibly
+  // aliased destination (same mechanism as shfl).
+  if (!core->shuffle_sources_valid()) {
+    for (unsigned source_lane = 0; source_lane < warp_size; ++source_lane) {
+      core->shuffle_sources()[source_lane] = 0;
+      if (!inst.active(source_lane)) continue;
+      auto *source = core->get_thread_info()[tid + source_lane];
+      if (!source->predicate_allows(*pI)) continue;
+      core->shuffle_sources()[source_lane] =
+          source->get_operand_value(pI->src1(), pI->dst(), B32_TYPE, source, 1)
+              .u32;
+    }
+    core->mark_shuffle_sources_valid();
+  }
+
+  int lane = inst.current_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+  // Destination lane L receives elements (row, col) = (2*(L%4), L/4)
+  // in its low half and (2*(L%4)+1, L/4) in its high half. Element
+  // (r, c) lives in source lane r*4 + c/2, half c%2.
+  unsigned col = lane / 4;
+  unsigned row_lo = 2 * (lane % 4);
+  unsigned src_lo_lane = row_lo * 4 + col / 2;
+  unsigned src_hi_lane = (row_lo + 1) * 4 + col / 2;
+  if (!inst.active(src_lo_lane) || !inst.active(src_hi_lane)) {
+    printf(
+        "GPGPU-Sim PTX: WARNING: movmatrix input value unpredictable for "
+        "inactive threads in a warp\n");
+  }
+  uint32_t lo = (core->shuffle_sources()[src_lo_lane] >> ((col % 2) * 16)) &
+                0xFFFFu;
+  uint32_t hi = (core->shuffle_sources()[src_hi_lane] >> ((col % 2) * 16)) &
+                0xFFFFu;
+  ptx_reg_t data;
+  data.u32 = lo | (hi << 16);
+  thread->set_operand_value(pI->dst(), data, B32_TYPE, thread, pI);
 }
 
 void shf_impl(const ptx_instruction *pI, ptx_thread_info *thread) {

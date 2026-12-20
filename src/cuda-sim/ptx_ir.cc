@@ -1188,6 +1188,14 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 64;  // two f32 values packed in 64 bits
       basic_type = -1;
       return 18;
+    case U16X2_TYPE:
+      size = 32;  // two u16 lanes packed in 32 bits
+      basic_type = 0;
+      return 24;
+    case S16X2_TYPE:
+      size = 32;  // two s16 lanes packed in 32 bits
+      basic_type = 1;
+      return 25;
     case F32_TYPE:
       size = 32;
       basic_type = -1;
@@ -1468,6 +1476,7 @@ ptx_instruction::ptx_instruction(
   m_rounding_mode = RN_OPTION;
   m_compare_op = -1;
   m_saturation_mode = 0;
+  m_relu_mode = false;
   m_clamp_mode = 0;
   m_left_mode = 0;
   m_geom_spec = 0;
@@ -1656,6 +1665,7 @@ ptx_instruction::ptx_instruction(
         m_saturation_mode = 1;
         break;
       case RELU_OPTION:
+        m_relu_mode = true;
         break;
       case SATFINITE_OPTION:
         m_saturation_mode = 1;
@@ -1997,6 +2007,7 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_CTA_GROUP_1_OPTION:
       case TCGEN05_CTA_GROUP_2_OPTION:
       case TCGEN05_KIND_F16_OPTION:
+      case TCGEN05_KIND_BF16_OPTION:
       case TCGEN05_KIND_TF32_OPTION:
       case TCGEN05_KIND_I8_OPTION:
       case TCGEN05_KIND_F8F6F4_OPTION:
@@ -2398,6 +2409,13 @@ function_info::function_info(int entry_point, gpgpu_context *ctx) {
   m_cluster_dim_must_be_set = false;
   m_nonportable_cluster_size_allowed = false;
   m_cluster_sched_policy = 0;
+  m_max_cluster_rank = 0;
+  m_blocks_are_clusters = false;
+  m_min_per_cta_memory = 0;
+  m_noreturn = false;
+  m_abi_preserve = -1;
+  m_abi_preserve_control = -1;
+  m_maxnreg = 0;
 }
 
 unsigned function_info::print_insn(unsigned pc, FILE *fp) const {

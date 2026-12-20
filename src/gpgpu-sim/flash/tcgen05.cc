@@ -121,7 +121,10 @@ static tcgen05_mma_kind_t tcgen05_mma_kind(const ptx_instruction *pI,
   static const struct {
     int option;
     tcgen05_mma_kind_t kind;
+  // .kind::bf16 is an alias for .kind::f16 with BF16 idesc types;
+  // the handler validates the idesc pairing for that spelling.
   } kKinds[] = {{TCGEN05_KIND_F16_OPTION, TCGEN05_MMA_KIND_F16},
+                {TCGEN05_KIND_BF16_OPTION, TCGEN05_MMA_KIND_F16},
                 {TCGEN05_KIND_TF32_OPTION, TCGEN05_MMA_KIND_TF32},
                 {TCGEN05_KIND_I8_OPTION, TCGEN05_MMA_KIND_I8},
                 {TCGEN05_KIND_F8F6F4_OPTION, TCGEN05_MMA_KIND_F8F6F4},
@@ -970,6 +973,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                       "and is not implemented");
   if (kind_count != 1)
     tcgen05_fatal(pI, "tcgen05.mma needs exactly one .kind qualifier");
+  const bool kind_bf16 = tcgen05_has_option(pI, TCGEN05_KIND_BF16_OPTION);
   const bool block_scaled = tcgen05_is_block_scaled(kind);
   const bool is_ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
   const bool sparse = tcgen05_has_option(pI, TCGEN05_SP_OPTION);
@@ -1106,6 +1110,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     desc = tcgen05_decode_narrow_mma_descriptor(idesc, cta_group, kind,
                                                 sparse, is_ws);
   }
+  if (kind_bf16) tcgen05_validate_kind_bf16_descriptor(desc);
   if (ashift && desc.m != 128 && desc.m != 256)
     tcgen05_fail("tcgen05.mma .ashift requires M=128 or M=256");
   if (a_in_tmem && desc.transpose_a)

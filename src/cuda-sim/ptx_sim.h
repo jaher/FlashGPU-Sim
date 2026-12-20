@@ -318,6 +318,8 @@ struct stack_entry {
     m_return_var_dst = NULL;
     m_call_uid = 0;
     m_valid = false;
+    m_dynamic_stack_end = 0;
+    m_frame_advance = 0;
   }
   stack_entry(symbol_table *s, function_info *f, unsigned pc, unsigned rpc,
               const symbol *return_var_src, const symbol *return_var_dst,
@@ -330,6 +332,8 @@ struct stack_entry {
     m_return_var_dst = return_var_dst;
     m_call_uid = call_uid;
     m_valid = true;
+    m_dynamic_stack_end = 0;
+    m_frame_advance = 0;
   }
 
   bool m_valid;
@@ -340,6 +344,11 @@ struct stack_entry {
   const symbol *m_return_var_src;
   const symbol *m_return_var_dst;
   unsigned m_call_uid;
+  // Caller alloca state saved across the call: frame-relative dynamic
+  // stack end, and how far the local-memory stack pointer advanced
+  // for the callee frame (caller frame plus live alloca bytes).
+  unsigned m_dynamic_stack_end;
+  unsigned m_frame_advance;
 };
 
 class ptx_version {
@@ -432,6 +441,7 @@ class ptx_thread_info {
 
   void ptx_fetch_inst(inst_t &inst) const;
   std::pair<unsigned, unsigned> cta_barrier_operands(const ptx_instruction &inst);
+  unsigned bar_warp_mask(const ptx_instruction &inst);
   bool predicate_allows(const ptx_instruction &inst);
   void ptx_exec_inst(warp_inst_t &inst, unsigned lane_id);
 
@@ -471,6 +481,7 @@ class ptx_thread_info {
   dim3 get_ctaid() const { return m_ctaid; }
   dim3 get_tid() const { return m_tid; }
   dim3 get_ntid() const { return m_ntid; }
+  dim3 get_nctaid() const { return m_nctaid; }
   int get_flat_tid() const {
     return m_tid.x + m_ntid.x * (m_tid.y + m_ntid.y * m_tid.z);
   }
@@ -571,6 +582,13 @@ class ptx_thread_info {
   unsigned get_local_mem_stack_pointer() const {
     return m_local_mem_stack_pointer;
   }
+  // Dynamic stack allocation (alloca/stacksave/stackrestore). The
+  // dynamic end is frame-relative, like local symbol offsets, so an
+  // alloca result is directly usable as an ld.local/st.local address.
+  unsigned dynamic_stack_end() const;
+  unsigned alloca_local(unsigned long long size, unsigned align);
+  unsigned stacksave_local() const { return dynamic_stack_end(); }
+  void stackrestore_local(unsigned saved);
 
   memory_space *get_global_memory() { return m_gpu->get_global_memory(); }
   memory_space *get_tex_memory() { return m_gpu->get_tex_memory(); }
@@ -662,6 +680,7 @@ class ptx_thread_info {
 
   std::list<stack_entry> m_callstack;
   unsigned m_local_mem_stack_pointer;
+  unsigned m_dynamic_stack_end;
 
   typedef compact_reg_map_t reg_map_t;
   std::list<reg_map_t> m_regs;

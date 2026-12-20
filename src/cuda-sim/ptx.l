@@ -107,7 +107,10 @@ addc    TC; yylval->int_value = ADDC_OP; return OPCODE;
 and	TC; yylval->int_value = AND_OP; return OPCODE;
 andn	TC; yylval->int_value = ANDN_OP; return OPCODE;
 atom	TC; yylval->int_value = ATOM_OP; return OPCODE;
-bar.warp 	TC; yylval->int_value = NOP_OP; return OPCODE;
+alloca	TC; yylval->int_value = ALLOCA_OP; return OPCODE;
+stacksave	TC; yylval->int_value = STACKSAVE_OP; return OPCODE;
+stackrestore	TC; yylval->int_value = STACKRESTORE_OP; return OPCODE;
+bar.warp 	TC; yylval->int_value = BAR_WARP_OP; return OPCODE;
 bar 	TC; yylval->int_value = BAR_OP; return OPCODE;
 barrier	TC; yylval->int_value = BAR_OP; return OPCODE;
 mbarrier 	TC; yylval->int_value = MBAR_OP; return OPCODE;
@@ -145,6 +148,7 @@ wgmma\.wait_group	TC; yylval->int_value = WGMMA_WAIT_GROUP_OP; return OPCODE;
 call	TC; BEGIN(NOT_OPCODE); yylval->int_value = CALL_OP; return OPCODE; // blocking opcode token in case the callee has the same name as an opcode
 callp   TC; BEGIN(NOT_OPCODE); yylval->int_value = CALLP_OP; return OPCODE;
 clz	TC; yylval->int_value = CLZ_OP; return OPCODE;
+clmad	TC; yylval->int_value = CLMAD_OP; return OPCODE;
 cnot	TC; yylval->int_value = CNOT_OP; return OPCODE;
 copysign TC; yylval->int_value = COPYSIGN_OP; return OPCODE;
 cos	TC; yylval->int_value = COS_OP; return OPCODE;
@@ -166,6 +170,8 @@ isspacep TC; yylval->int_value = ISSPACEP_OP; return OPCODE;
 multimem\.ld_reduce TC; yylval->int_value = MULTIMEM_LD_REDUCE_OP; return OPCODE;
 multimem\.st TC; yylval->int_value = MULTIMEM_ST_OP; return OPCODE;
 multimem\.red TC; yylval->int_value = MULTIMEM_RED_OP; return OPCODE;
+istypep TC; yylval->int_value = ISTYPEP_OP; return OPCODE;
+applypriority TC; yylval->int_value = APPLYPRIORITY_OP; return OPCODE;
 ld      TC; yylval->int_value = LD_OP; return OPCODE;
 ld.volatile TC; yylval->int_value = LD_OP; return OPCODE;
 ldu     TC; yylval->int_value = LDU_OP; return OPCODE;
@@ -212,6 +218,7 @@ setp    TC; yylval->int_value = SETP_OP; return OPCODE;
 set	TC; yylval->int_value = SET_OP; return OPCODE;
 setmaxnreg	TC; yylval->int_value = SETMAXNREG_OP; return OPCODE;
 shfl	TC; yylval->int_value = SHFL_OP; return OPCODE;
+movmatrix TC; yylval->int_value = MOVMATRIX_OP; return OPCODE;
 shf	TC; yylval->int_value = SHF_OP; return OPCODE;
 shl     TC; yylval->int_value = SHL_OP; return OPCODE;
 shr     TC; yylval->int_value = SHR_OP; return OPCODE;
@@ -337,9 +344,23 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.global.volatile TC; return GLOBAL_DIRECTIVE; //TODO: fix this!
 \.local  TC; return LOCAL_DIRECTIVE;
 \.loc[ \t][^\n]*  TC; /* skip .loc debug directive */
+\.loc_intermediate[ \t][^\n]*  TC; /* skip .loc_intermediate debug directive */
 \.maxnctapersm TC; return MAXNCTAPERSM_DIRECTIVE;
 \.maxnreg TC; return MAXNNREG_DIRECTIVE;
 \.maxntid TC; return MAXNTID_DIRECTIVE;
+\.maxclusterrank TC; return MAXCLUSTERRANK_DIRECTIVE;
+\.noreturn TC; return NORETURN_DIRECTIVE;
+\.common TC; return COMMON_DIRECTIVE;
+\.abi_preserve_control TC; return ABI_PRESERVE_CONTROL_DIRECTIVE;
+\.abi_preserve TC; return ABI_PRESERVE_DIRECTIVE;
+\.blocksareclusters TC; return BLOCKSARECLUSTERS_DIRECTIVE;
+\.minperctamemory TC; return MINPERCTAMEMORY_DIRECTIVE;
+\.language TC; return LANGUAGE_DIRECTIVE;
+\.metadata_section TC; return METADATA_SECTION_DIRECTIVE;
+\.metadata_domain TC; return METADATA_DOMAIN_DIRECTIVE;
+\.metadata_index TC; return METADATA_INDEX_DIRECTIVE;
+\.metadata_label TC; return METADATA_LABEL_DIRECTIVE;
+\.metadata TC; return METADATA_DIRECTIVE;
 \.minnctapersm TC; return MINNCTAPERSM_DIRECTIVE;
 \.param  TC; return PARAM_DIRECTIVE;
 \.pragma TC; return PRAGMA_DIRECTIVE;
@@ -370,6 +391,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.ptr TC; return PTR_DIRECTIVE; /* Added for new OpenCL genrated code */
 
 "%clock" TC; yylval->int_value = CLOCK_REG; return SPECIAL_REGISTER;
+"%clock_hi" TC; yylval->int_value = CLOCK_HI_REG; return SPECIAL_REGISTER;
 "%halfclock" TC; yylval->int_value = HALFCLOCK_ID; return SPECIAL_REGISTER;
 "%clock64" TC; yylval->int_value = CLOCK64_REG; return SPECIAL_REGISTER;
 "%globaltimer_lo" TC; yylval->int_value = GLOBALTIMER_LO_REG; return SPECIAL_REGISTER;
@@ -403,12 +425,27 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 "%ntid"  TC; yylval->int_value = NTID_REG; return SPECIAL_REGISTER;
 "%nsmid"  TC; yylval->int_value = NSMID_REG; return SPECIAL_REGISTER;
 "%nwarpid"  TC; yylval->int_value = NWARPID_REG; return SPECIAL_REGISTER;
-"%pm"[0-3]  TC; {
+"%pm"[0-7]"_64"  TC; {
+  unsigned reg = 0;
+  sscanf(yytext+3,"%u",&reg);
+  yylval->int_value = (static_cast<long long>(reg) << 16) + PM64_REG;
+  return SPECIAL_REGISTER;
+}
+"%pm"[0-7]  TC; {
   unsigned reg = 0;
   sscanf(yytext+3,"%u",&reg);
   yylval->int_value = (static_cast<long long>(reg) << 16) + PM_REG;
   return SPECIAL_REGISTER;
 }
+"%reserved_smem_offset_begin" TC; yylval->int_value = RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_end" TC; yylval->int_value = (1LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_cap" TC; yylval->int_value = (2LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_"[0-1] TC; yylval->int_value = (3LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%current_graph_exec" TC; yylval->int_value = CURRENT_GRAPH_EXEC_REG; return SPECIAL_REGISTER;
+"%perctamemoryoffset" TC; yylval->int_value = PERCTA_MEMORY_OFFSET_REG; return SPECIAL_REGISTER;
+"%perctamemorysize" TC; yylval->int_value = PERCTA_MEMORY_SIZE_REG; return SPECIAL_REGISTER;
+"%locality_domain_id" TC; yylval->int_value = LOCALITY_DOMAIN_ID_REG; return SPECIAL_REGISTER;
+"%locality_domain_supplemental_sm" TC; yylval->int_value = LOCALITY_DOMAIN_SUPPLEMENTAL_SM_REG; return SPECIAL_REGISTER;
 "%smid"  TC; yylval->int_value = SMID_REG; return SPECIAL_REGISTER;
 "%tid"  TC; yylval->int_value = TID_REG; return SPECIAL_REGISTER;
 "%warpid"  TC; yylval->int_value = WARPID_REG; return SPECIAL_REGISTER;
@@ -435,6 +472,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.s64  TC;  return S64_TYPE;
 \.u8   TC;  return U8_TYPE;
 \.u16  TC;  return U16_TYPE;
+\.u16x2  TC;  return U16X2_TYPE;
+\.s16x2  TC;  return S16X2_TYPE;
 \.u32  TC;  return U32_TYPE;
 \.u64  TC;  return U64_TYPE;
 \.f16  TC;  return F16_TYPE;
@@ -598,6 +637,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.cta_group::1 TC; return TCGEN05_CTA_GROUP_1_OPTION;
 \.cta_group::2 TC; return TCGEN05_CTA_GROUP_2_OPTION;
 \.kind::f16 TC; return TCGEN05_KIND_F16_OPTION;
+\.kind::bf16 TC; return TCGEN05_KIND_BF16_OPTION;
 \.kind::tf32 TC; return TCGEN05_KIND_TF32_OPTION;
 \.kind::i8 TC; return TCGEN05_KIND_I8_OPTION;
 \.kind::f8f6f4 TC; return TCGEN05_KIND_F8F6F4_OPTION;
@@ -862,7 +902,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \n        TC; 
 }
 
-<INITIAL>{
+<INITIAL,IN_FUNC_DECL>{
 "\""  BEGIN(IN_STRING);
 }
 <IN_STRING>{
