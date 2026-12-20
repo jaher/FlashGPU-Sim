@@ -136,9 +136,11 @@ __global__ void load_swizzle96_kernel(const CUtensorMap *load_tmap,
 
 CUtensorMap *upload_tmap(const CUtensorMap &host) {
   CUtensorMap *dev = nullptr;
-  CHECK_CUDA(cudaMalloc(&dev, sizeof(CUtensorMap)));
-  CHECK_CUDA(cudaMemcpy(dev, &host, sizeof(CUtensorMap),
-                        cudaMemcpyHostToDevice));
+  // CHECK_CUDA is ASSERT-based and cannot return from this non-void helper.
+  EXPECT_EQ(cudaMalloc(&dev, sizeof(CUtensorMap)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dev, &host, sizeof(CUtensorMap),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
   return dev;
 }
 
