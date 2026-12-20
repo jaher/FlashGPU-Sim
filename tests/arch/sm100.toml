@@ -16,6 +16,7 @@ sources = [
   "host_checks/cuda_memory_batch_remainder_test.cc",
   "host_checks/cuda_graph_stream_graphics_remainder_test.cc",
   "host_checks/cuda_peer_memset2d_test.cc",
+  "host_checks/cuda_error_name_coop_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/ptx_red_test.cu",
