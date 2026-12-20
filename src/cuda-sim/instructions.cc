@@ -6823,9 +6823,10 @@ static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
               maximum ? "max" : "min", pI->to_string().c_str());
       abort();
     }
-  } else if (pI->relu_mode() && i_type != S32_TYPE && i_type != S16X2_TYPE) {
+  } else if (pI->relu_mode() && i_type != S32_TYPE && i_type != S16X2_TYPE &&
+             i_type != S8X4_TYPE) {
     fprintf(stderr,
-            "GPGPU-Sim PTX: ERROR ** .relu on %s requires .s32/.s16x2 "
+            "GPGPU-Sim PTX: ERROR ** .relu on %s requires .s32/.s16x2/.s8x4 "
             "(fail-closed): %s\n",
             maximum ? "max" : "min", pI->to_string().c_str());
     abort();
