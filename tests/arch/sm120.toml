@@ -77,6 +77,7 @@ sources = [
   "integration/ptx_red_test.cu",
   "integration/ptx_mbarrier_test_wait_test.cu",
   "integration/ptx_bf16_arith_test.cu",
+  "integration/cuda_device_runtime_remainder_test.cu",
   "integration/leading_bit_test.cu",
   "integration/vector_operand_test.cu",
   "integration/vector_modifier_order_test.cu",

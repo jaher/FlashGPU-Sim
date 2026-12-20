@@ -24,6 +24,7 @@ sources = [
   "integration/ptx_bf16_arith_test.cu",
   "integration/ptx_redux_sync_test.cu",
   "integration/ptx_packed_cvt_test.cu",
+  "integration/cuda_device_runtime_remainder_test.cu",
   "integration/leading_bit_test.cu",
   "integration/vector_operand_test.cu",
   "integration/vector_modifier_order_test.cu",
