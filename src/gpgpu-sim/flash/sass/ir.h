@@ -48,18 +48,6 @@ inline bool architecture_is_supported(architecture arch) {
 // sm100/sm103, future parts) keep their exact SASSIR spelling in
 // kernel::arch_name so a fail-closed report names the part it rejected
 // instead of collapsing every unknown architecture into one message.
-inline const char *architecture_name(architecture arch) {
-  switch (arch) {
-  case architecture::kSm90:
-    return "sm90";
-  case architecture::kSm120:
-    return "sm120";
-  case architecture::kUnknown:
-    return "unknown";
-  }
-  return "unknown";
-}
-
 enum class operand_kind {
   kOpaque,
   kRegister,
