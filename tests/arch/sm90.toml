@@ -10,6 +10,7 @@ sources = [
   "host_checks/ptx_integer_literal_test.cc",
   "host_checks/vm_multicast_external_greenctx_test.cc",
   "integration/vm_multicast_kernel_test.cu",
+  "host_checks/cuda_device_exec_remainder_test.cc",
   # Host-side simulator regression.
   "unit/register_view_reload_test.cc",
   "unit/kernel_retirement_test.cc",

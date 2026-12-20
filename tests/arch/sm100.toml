@@ -12,6 +12,7 @@ sources = [
   "host_checks/ptx_integer_literal_test.cc",
   "host_checks/vm_multicast_external_greenctx_test.cc",
   "integration/vm_multicast_kernel_test.cu",
+  "host_checks/cuda_device_exec_remainder_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/ptx_red_test.cu",
