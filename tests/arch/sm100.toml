@@ -14,6 +14,7 @@ sources = [
   "integration/vm_multicast_kernel_test.cu",
   "host_checks/cuda_device_exec_remainder_test.cc",
   "host_checks/cuda_memory_batch_remainder_test.cc",
+  "host_checks/cuda_graph_stream_graphics_remainder_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/ptx_red_test.cu",
