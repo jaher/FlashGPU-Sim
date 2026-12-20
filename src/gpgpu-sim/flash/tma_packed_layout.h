@@ -462,9 +462,17 @@ inline void emit_row(const tensormap_descriptor_t &tm, const int64_t coord[5],
   if (stride0 == 1) {
     const int64_t start = coord[0];
     const int64_t end = start + loaded;
-    const int64_t valid_start = start < 0 ? 0 : start;
-    const int64_t valid_end =
-        end > f.globalDim[0] ? f.globalDim[0] : end;
+    // Clamp the valid interval into [start, end]: for a tile lying
+    // fully beyond (start > globalDim) or fully before (end < 0) the
+    // tensor, the unclamped interval would make a fill span start at
+    // the tensor edge instead of the tile edge, over-emitting
+    // tile+overshoot bytes at the wrong address.
+    int64_t valid_start = start < 0 ? 0 : start;
+    if (valid_start > end)
+      valid_start = end;
+    int64_t valid_end = end > f.globalDim[0] ? f.globalDim[0] : end;
+    if (valid_end < start)
+      valid_end = start;
     auto emit_span = [&](int64_t span_start, int64_t span_end, bool valid) {
       if (span_start >= span_end)
         return;
