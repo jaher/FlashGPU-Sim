@@ -1298,7 +1298,7 @@ TEST(SassTimingProjectionTest, OutOfRangeOperandIndicesFailClosed) {
     SCOPED_TRACE(operands);
     const auto source = official_instruction(0, "MOV", operands);
     EXPECT_FALSE(source.operands_structured);
-    EXPECT_DEATH(timing_instruction(source), "FlashGPU-Sim panic:");
+    EXPECT_DEATH(timing_instruction{source}, "FlashGPU-Sim panic:");
   }
   const auto guarded = official_instruction(0, "MOV", "R1,R2", "@P99");
   EXPECT_FALSE(guarded.operands_structured);
