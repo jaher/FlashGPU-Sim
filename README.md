@@ -61,8 +61,13 @@ Triton Capture:
 A physical GPU is not required to build or run FlashGPU-Sim;
 it is only needed for Triton autotuning, reference-output capture, and Nsight Compute measurements.
 
-> An experimental [Docker development environment](docker/README.md) is also
-> available.
+> An experimental [Docker development and CI environment](docker/README.md) is
+> also available. When running CI test suites locally (or if the pinned
+> prebuilt CI container digest is unavailable or stale), build
+> `docker/Dockerfile.ci` (and `docker/Dockerfile.ci-sass` for SASS jobs)
+> locally and run suites serially with bounded memory and low build
+> parallelism (`--memory=7g --memory-swap=7g -e CI_BUILD_JOBS=2`); see
+> [docker/README.md](docker/README.md#ci-image).
 
 ### Build the Simulator
 

@@ -91,23 +91,45 @@ simulator dependencies and Python stack used by CI. It has CPU-only PyTorch
 for offline Triton capture and omits Nsight Compute. Source and test binaries
 are supplied by the mounted checkout.
 
-The [PR workflow](../.github/workflows/pr-tests.yml) selects the prebuilt image
-by immutable digest. If that pinned image is unavailable or stale for your
-checkout (for example it predates a toolchain the tests now need), build the
-equivalent image locally from `Dockerfile.ci` as below and run the suite in
-it instead — this is the same workaround the workflow's CUDA 13.3 job uses,
-building `Dockerfile.ci` and then `Dockerfile.ci-sass` on top of it. Run
-test suites serially (one suite at a time, low build parallelism such as
-`CI_BUILD_JOBS=2`, and a container memory cap) to avoid out-of-memory kills
-during parallel builds.
-
-Build and smoke-test the equivalent environment locally:
+The [PR workflow](../.github/workflows/pr-tests.yml) normally selects the
+prebuilt image by immutable digest. If the pinned `ghcr.io` CI image digest is
+unavailable or stale (or when reproducing the CUDA 13.3 SASS baseline job),
+build the CI images locally from `docker/Dockerfile.ci` and
+`docker/Dockerfile.ci-sass` instead:
 
 ```bash
-docker build -f docker/Dockerfile.ci \
-  -t flashgpu-sim-ci:local .
+# Base CI image (CUDA toolkit, simulator dependencies, Python/Triton stack):
+docker build -f docker/Dockerfile.ci -t flashgpu-ci-base .
+
+# SASS baseline layer on top of the local base image:
+docker build -f docker/Dockerfile.ci-sass \
+  --build-arg CI_IMAGE=flashgpu-ci-base \
+  -t flashgpu-ci-sass .
+```
+
+Run CI suites **serially** (one `CI_JOB` at a time) inside a memory-capped
+container with low build parallelism to avoid OOM during C++ compilation and
+simulation:
+
+```bash
+docker run --rm \
+  --memory=7g \
+  --memory-swap=7g \
+  -e CI=true \
+  -e CI_JOB=unit \
+  -e CI_BUILD_JOBS=2 \
+  -e OMP_NUM_THREADS=4 \
+  -v "$PWD:/gpgpu-sim" \
+  -w /gpgpu-sim \
+  flashgpu-ci-base \
+  bash -c "./tests/ci/run_ci_tests.sh"
+```
+
+Smoke-test the local CI image before running full suites:
+
+```bash
 docker run --rm \
   -v "$PWD:/gpgpu-sim:ro" \
-  flashgpu-sim-ci:local \
+  flashgpu-ci-base \
   bash -c 'python3 -c "import torch, triton, TritonTrace" && nvcc --version'
 ```
