@@ -749,7 +749,10 @@ protected:
 // --- Tensor 3D Cluster Multicast Test Fixture ---
 class TMAClusterMulticastTensor3DTest : public ::testing::Test {
 protected:
-    static constexpr int TILE_DIM = 2;  // 2x2x2 = 8 floats = 32 bytes
+    // 4x4x4 = 64 floats; the innermost box dimension must span a
+    // multiple of 16 bytes (4 floats), so a 2-wide tile is not a
+    // legal tensormap box.
+    static constexpr int TILE_DIM = 4;
     static constexpr int D0 = 4;
     static constexpr int D1 = 4;
     static constexpr int D2 = 4;
