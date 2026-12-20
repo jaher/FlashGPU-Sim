@@ -818,6 +818,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.tensormap TC; return TENSORMAP_OPTION;
 \.read TC; return READ_OPTION;
 \.bulk_group TC; return BULK_GROUP_OPTION;
+\.reduce TC; return REDUCE_OPTION;
 
 \.commit_group TC; return COMMIT_GROUP_OPTION;
 \.wait_group TC; return WAIT_GROUP_OPTION;

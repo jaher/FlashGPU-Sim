@@ -408,6 +408,7 @@ class ptx_recognizer;
 %token	TENSORMAP_OPTION;
 %token	READ_OPTION;
 %token	BULK_GROUP_OPTION;
+%token	REDUCE_OPTION;
 %token	CLUSTER_OPTION;
 %token	SHARED_CTA_OPTION;
 %token	SHARED_CLUSTER_OPTION;
@@ -1089,6 +1090,7 @@ option: type_spec
 	| TENSORMAP_OPTION { recognizer->add_option(TENSORMAP_OPTION); }
 	| READ_OPTION { recognizer->add_option(READ_OPTION); }
 	| BULK_GROUP_OPTION { recognizer->add_option(BULK_GROUP_OPTION); }
+	| REDUCE_OPTION { recognizer->add_option(REDUCE_OPTION); }
 	| CLUSTER_OPTION { recognizer->add_option(CLUSTER_OPTION); }
 	| SHARED_CTA_OPTION { recognizer->add_option(SHARED_CTA_OPTION); recognizer->add_option(CTA_OPTION); }
 	| SHARED_CLUSTER_OPTION { recognizer->add_option(SHARED_CLUSTER_OPTION); recognizer->add_option(CLUSTER_OPTION); }
