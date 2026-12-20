@@ -112,7 +112,7 @@ __device__ __forceinline__ void drain_d(uint32_t taddr, uint32_t *out,
 }
 
 __global__ void f8_sparse_kernel(const uint32_t *meta_words, float *out) {
-#if __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) uint8_t a_smem[4096];
   __shared__ __align__(1024) uint8_t b_smem[2048];
   __shared__ __align__(1024) uint32_t meta_smem[128 * 4];
@@ -164,7 +164,7 @@ __global__ void f8_sparse_kernel(const uint32_t *meta_words, float *out) {
 }
 
 __global__ void mxf4_sparse_kernel(const uint32_t *meta_words, float *out) {
-#if __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) uint8_t a_smem[4096];
   __shared__ __align__(1024) uint8_t b_smem[1024];
   __shared__ __align__(1024) uint32_t meta_smem[128 * 4];
@@ -220,7 +220,7 @@ __global__ void mxf4_sparse_kernel(const uint32_t *meta_words, float *out) {
 }
 
 __global__ void i8_sparse_tmem_kernel(const uint32_t *meta_words, int32_t *out) {
-#if __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) uint8_t b_smem[1024];
   __shared__ __align__(1024) uint32_t meta_smem[128 * 4];
   __shared__ __align__(1024) uint32_t a_smem[128 * 4];

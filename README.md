@@ -47,7 +47,11 @@ DSM is currently enabled only in `SM90_H200` and its derived `SM90_H200_SXM`. De
 
 Simulator Build:
 
-- CUDA Toolkit 12.8 or later (required for SM120 support)
+- CUDA Toolkit 12.8 or later (required for SM120 support). With a
+  CUDA 13 toolkit the runtime/driver shims export the CUDA 13 ABI
+  forms whose signatures changed under the same symbol names
+  (`cudaMemLocation` managed-memory entry points and edge-data
+  graph entry points); earlier toolkits keep the pre-13 forms.
 - GCC/G++ with C++17 and OpenMP support
 - GNU Make, Flex, Bison, zlib development headers, and X11/OpenGL development
   headers

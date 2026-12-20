@@ -135,7 +135,8 @@ __device__ uint32_t shared_u32_addr(const void *ptr) {
 
 __global__ void tcgen05_cp_kernel(const uint32_t *src, int src_words,
                                   int mode, uint32_t *out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+// tcgen05/TMEM exists on sm_100a/sm_103a only, not sm_120a.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) uint32_t smem[kMaxSrcRows * kWordsPerRow];
   __shared__ __align__(8) uint64_t mbar;
   __shared__ uint32_t tmem_base;

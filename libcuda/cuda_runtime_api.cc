@@ -4690,10 +4690,14 @@ __host__ cudaError_t CUDARTAPI cudaMallocManaged(void **devPtr, size_t size,
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemPrefetchAsync(const void *devPtr,
-                                                    size_t count,
-                                                    int dstDevice,
-                                                    cudaStream_t stream) {
+// CUDA 13 replaced the int-device forms of cudaMemPrefetchAsync and
+// cudaMemAdvise with cudaMemLocation forms (plus a flags word for
+// prefetch); the symbol names did not change, so the exported
+// signature must match the toolkit the caller was compiled against.
+// Both spellings funnel into these device-ordinal implementations.
+static cudaError_t managed_mem_prefetch_async(const void *devPtr,
+                                              size_t count, int dstDevice,
+                                              cudaStream_t stream) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   (void)stream;
   ManagedAllocation *alloc = managed_lookup(devPtr, nullptr);
@@ -4716,9 +4720,9 @@ __host__ cudaError_t CUDARTAPI cudaMemPrefetchAsync(const void *devPtr,
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemAdvise(const void *devPtr, size_t count,
-                                             enum cudaMemoryAdvise advice,
-                                             int device) {
+static cudaError_t managed_mem_advise(const void *devPtr, size_t count,
+                                      enum cudaMemoryAdvise advice,
+                                      int device) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   ManagedAllocation *alloc = managed_lookup(devPtr, nullptr);
   if (!alloc) return g_last_cudaError = cudaErrorInvalidValue;
@@ -4748,6 +4752,56 @@ __host__ cudaError_t CUDARTAPI cudaMemAdvise(const void *devPtr, size_t count,
   }
   return g_last_cudaError = cudaSuccess;
 }
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+static bool managed_location_device(struct cudaMemLocation location,
+                                    int *device) {
+  switch (location.type) {
+    case cudaMemLocationTypeDevice:
+      *device = location.id;
+      return true;
+    case cudaMemLocationTypeHost:
+    case cudaMemLocationTypeHostNuma:
+    case cudaMemLocationTypeHostNumaCurrent:
+      *device = cudaCpuDeviceId;
+      return true;
+    default:
+      return false;
+  }
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemPrefetchAsync(
+    const void *devPtr, size_t count, struct cudaMemLocation location,
+    unsigned int flags, cudaStream_t stream) {
+  if (flags != 0) return g_last_cudaError = cudaErrorInvalidValue;
+  int device = 0;
+  if (!managed_location_device(location, &device))
+    return g_last_cudaError = cudaErrorInvalidValue;
+  return managed_mem_prefetch_async(devPtr, count, device, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemAdvise(const void *devPtr, size_t count,
+                                             enum cudaMemoryAdvise advice,
+                                             struct cudaMemLocation location) {
+  int device = 0;
+  if (!managed_location_device(location, &device))
+    return g_last_cudaError = cudaErrorInvalidValue;
+  return managed_mem_advise(devPtr, count, advice, device);
+}
+#else
+__host__ cudaError_t CUDARTAPI cudaMemPrefetchAsync(const void *devPtr,
+                                                    size_t count,
+                                                    int dstDevice,
+                                                    cudaStream_t stream) {
+  return managed_mem_prefetch_async(devPtr, count, dstDevice, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemAdvise(const void *devPtr, size_t count,
+                                             enum cudaMemoryAdvise advice,
+                                             int device) {
+  return managed_mem_advise(devPtr, count, advice, device);
+}
+#endif
 
 __host__ cudaError_t CUDARTAPI
 cudaMemRangeGetAttribute(void *data, size_t dataSize,
@@ -10927,11 +10981,14 @@ CUresult CUDAAPI cuPointerGetAttribute(void *data,
 
 #if CUDART_VERSION >= 8000
 
-CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
-                                    CUdevice dstDevice, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
+// CUDA 13 replaced the CUdevice forms of cuMemPrefetchAsync and
+// cuMemAdvise with CUmemLocation forms under the same symbol names
+// (the _v2 spellings keep the location form on every toolkit, and
+// cuMemPrefetchAsync_ptsz keeps the CUdevice form).  Export the
+// signature matching the toolkit, funneling into these internals.
+static CUresult driver_mem_prefetch_async(CUdeviceptr devPtr, size_t count,
+                                          CUdevice dstDevice,
+                                          CUstream hStream) {
   (void)hStream;
   if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
   if (dstDevice != 0 && dstDevice != -1) return CUDA_ERROR_INVALID_DEVICE;
@@ -10940,11 +10997,8 @@ CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemAdvise(CUdeviceptr devPtr, size_t count,
-                             CUmem_advise advice, CUdevice device) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
+static CUresult driver_mem_advise(CUdeviceptr devPtr, size_t count,
+                                  CUmem_advise advice, CUdevice device) {
   if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
   if (device != 0 && device != -1) return CUDA_ERROR_INVALID_DEVICE;
   auto &a = driver_stream_state().advice[(unsigned long long)devPtr];
@@ -11412,7 +11466,7 @@ extern "C" CUresult CUDAAPI cuMemAdvise_v2(CUdeviceptr devPtr, size_t count,
   bool ok = false;
   CUdevice device = driver_location_device(location, &ok);
   if (!ok) return CUDA_ERROR_INVALID_VALUE;
-  return cuMemAdvise(devPtr, count, advice, device);
+  return driver_mem_advise(devPtr, count, advice, device);
 }
 extern "C" CUresult CUDAAPI cuMemPrefetchAsync_v2(CUdeviceptr devPtr,
                                                   size_t count,
@@ -11423,10 +11477,48 @@ extern "C" CUresult CUDAAPI cuMemPrefetchAsync_v2(CUdeviceptr devPtr,
   bool ok = false;
   CUdevice device = driver_location_device(location, &ok);
   if (!ok) return CUDA_ERROR_INVALID_VALUE;
-  return cuMemPrefetchAsync(devPtr, count, device, hStream);
+  return driver_mem_prefetch_async(devPtr, count, device, hStream);
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+// The vendored cuda_api.h still declares the CUdevice forms, so the
+// location forms are defined under internal names and exported
+// under the public symbols with asm labels.
+extern "C" CUresult CUDAAPI cuMemAdvise_location(CUdeviceptr devPtr,
+                                                 size_t count,
+                                                 CUmem_advise advice,
+                                                 DriverMemLocation location)
+    __asm__("cuMemAdvise");
+extern "C" CUresult CUDAAPI cuMemAdvise_location(CUdeviceptr devPtr,
+                                                 size_t count,
+                                                 CUmem_advise advice,
+                                                 DriverMemLocation location) {
+  return cuMemAdvise_v2(devPtr, count, advice, location);
+}
+extern "C" CUresult CUDAAPI cuMemPrefetchAsync_location(
+    CUdeviceptr devPtr, size_t count, DriverMemLocation location,
+    unsigned int flags, CUstream hStream) __asm__("cuMemPrefetchAsync");
+extern "C" CUresult CUDAAPI cuMemPrefetchAsync_location(
+    CUdeviceptr devPtr, size_t count, DriverMemLocation location,
+    unsigned int flags, CUstream hStream) {
+  return cuMemPrefetchAsync_v2(devPtr, count, location, flags, hStream);
+}
+#else
+extern "C" CUresult CUDAAPI cuMemAdvise(CUdeviceptr devPtr, size_t count,
+                                        CUmem_advise advice,
+                                        CUdevice device) {
+  return driver_mem_advise(devPtr, count, advice, device);
+}
+extern "C" CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr,
+                                               size_t count,
+                                               CUdevice dstDevice,
+                                               CUstream hStream) {
+  return driver_mem_prefetch_async(devPtr, count, dstDevice, hStream);
+}
+#endif
+
 #endif /* CUDART_VERSION >= 8000 */
+
 
 /** @} */ /* END CUDA_EVENT */
 
@@ -12918,7 +13010,11 @@ extern "C" CUresult CUDAAPI cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr,
                                                     size_t count,
                                                     CUdevice dstDevice,
                                                     CUstream hStream) {
+#if CUDART_VERSION >= 8000
+  return driver_mem_prefetch_async(devPtr, count, dstDevice, hStream);
+#else
   return cuMemPrefetchAsync(devPtr, count, dstDevice, hStream);
+#endif
 }
 
 namespace {

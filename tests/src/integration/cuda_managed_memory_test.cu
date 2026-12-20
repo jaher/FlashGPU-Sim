@@ -13,6 +13,43 @@ __global__ void managed_add(int *data, int n, int delta) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) data[i] += delta;
 }
+
+// CUDA 13 replaced the int-device forms of cudaMemPrefetchAsync and
+// cudaMemAdvise with cudaMemLocation forms; spell both through
+// helpers so the test builds against either toolkit.
+cudaError_t mem_prefetch(const void *ptr, size_t count, int device,
+                         cudaStream_t stream) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  cudaMemLocation location{};
+  if (device == cudaCpuDeviceId) {
+    location.type = cudaMemLocationTypeHost;
+    location.id = 0;
+  } else {
+    location.type = cudaMemLocationTypeDevice;
+    location.id = device;
+  }
+  return cudaMemPrefetchAsync(ptr, count, location, 0, stream);
+#else
+  return cudaMemPrefetchAsync(ptr, count, device, stream);
+#endif
+}
+
+cudaError_t mem_advise(const void *ptr, size_t count,
+                       cudaMemoryAdvise advice, int device) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  cudaMemLocation location{};
+  if (device == cudaCpuDeviceId) {
+    location.type = cudaMemLocationTypeHost;
+    location.id = 0;
+  } else {
+    location.type = cudaMemLocationTypeDevice;
+    location.id = device;
+  }
+  return cudaMemAdvise(ptr, count, advice, location);
+#else
+  return cudaMemAdvise(ptr, count, advice, device);
+#endif
+}
 }  // namespace
 
 TEST(CudaManagedMemoryTest, HostWriteKernelReadBack) {
@@ -58,12 +95,12 @@ TEST(CudaManagedMemoryTest, PrefetchAdviseAndAttributes) {
   ASSERT_EQ(cudaMallocManaged(&data, N * sizeof(int)), cudaSuccess);
   for (int i = 0; i < N; i++) data[i] = i * 2;
 
-  ASSERT_EQ(cudaMemAdvise(data, N * sizeof(int), cudaMemAdviseSetReadMostly, 0),
+  ASSERT_EQ(mem_advise(data, N * sizeof(int), cudaMemAdviseSetReadMostly, 0),
             cudaSuccess);
-  ASSERT_EQ(cudaMemAdvise(data, N * sizeof(int),
+  ASSERT_EQ(mem_advise(data, N * sizeof(int),
                           cudaMemAdviseSetPreferredLocation, 0),
             cudaSuccess);
-  ASSERT_EQ(cudaMemAdvise(data, N * sizeof(int), cudaMemAdviseSetAccessedBy,
+  ASSERT_EQ(mem_advise(data, N * sizeof(int), cudaMemAdviseSetAccessedBy,
                           cudaCpuDeviceId),
             cudaSuccess);
 
@@ -80,7 +117,7 @@ TEST(CudaManagedMemoryTest, PrefetchAdviseAndAttributes) {
             cudaSuccess);
   EXPECT_EQ(preferred, 0);
 
-  ASSERT_EQ(cudaMemPrefetchAsync(data, N * sizeof(int), 0, nullptr),
+  ASSERT_EQ(mem_prefetch(data, N * sizeof(int), 0, nullptr),
             cudaSuccess);
   int last_prefetch = -99;
   ASSERT_EQ(cudaMemRangeGetAttribute(&last_prefetch, sizeof(int),
@@ -90,7 +127,7 @@ TEST(CudaManagedMemoryTest, PrefetchAdviseAndAttributes) {
   EXPECT_EQ(last_prefetch, 0);
 
   managed_add<<<1, N>>>(data, N, 1);
-  ASSERT_EQ(cudaMemPrefetchAsync(data, N * sizeof(int), cudaCpuDeviceId,
+  ASSERT_EQ(mem_prefetch(data, N * sizeof(int), cudaCpuDeviceId,
                                 nullptr),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -111,15 +148,15 @@ TEST(CudaManagedMemoryTest, InvalidArguments) {
   EXPECT_EQ(cudaMallocManaged(reinterpret_cast<void **>(&data), 16, 0x8000),
             cudaErrorInvalidValue);
   int stack_value = 0;
-  EXPECT_EQ(cudaMemPrefetchAsync(&stack_value, sizeof(int), 0, nullptr),
+  EXPECT_EQ(mem_prefetch(&stack_value, sizeof(int), 0, nullptr),
             cudaErrorInvalidValue);
-  EXPECT_EQ(cudaMemAdvise(&stack_value, sizeof(int),
+  EXPECT_EQ(mem_advise(&stack_value, sizeof(int),
                           cudaMemAdviseSetReadMostly, 0),
             cudaErrorInvalidValue);
   ASSERT_EQ(cudaMallocManaged(&data, 64), cudaSuccess);
-  EXPECT_EQ(cudaMemPrefetchAsync(data, 64, -5, nullptr),
+  EXPECT_EQ(mem_prefetch(data, 64, -5, nullptr),
             cudaErrorInvalidDevice);
-  EXPECT_EQ(cudaMemAdvise(data, 4096, cudaMemAdviseSetReadMostly, 0),
+  EXPECT_EQ(mem_advise(data, 4096, cudaMemAdviseSetReadMostly, 0),
             cudaErrorInvalidValue);
   ASSERT_EQ(cudaFree(data), cudaSuccess);
 }

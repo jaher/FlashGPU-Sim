@@ -296,16 +296,32 @@ TEST(Tcgen05Mxf4K96Test, DescriptorAndScaleVecResolution) {
       1, TCGEN05_MMA_KIND_MXF4NVF4, TCGEN05_SCALE_QUALIFIER_BLOCK16, 107);
   EXPECT_EQ(nvf4.k, 96u);
   EXPECT_EQ(nvf4.scale_vec, 6u);
-  // .scale_vec counts stay 2/4 at K=96 (48/24 K per scale factor).
+  // .scale_vec::NX requires sm_100a; on sm_103a it fails closed
+  // (block16/block32 are the Ultra spellings), even at K=96.
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(64, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_2X, 103),
+               "scale_vec");
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(64, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE4M3, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4NVF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_4X, 103),
+               "scale_vec");
+  // .scale_vec counts stay 2/4 on sm_100a at K=64.
   auto vec2 = tcgen05_decode_block_scaled_mma_descriptor(
       block_idesc(64, TCGEN05_MXF4_FORMAT_E2M1, TCGEN05_MXF4_FORMAT_E2M1,
-                  TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
-      1, TCGEN05_MMA_KIND_MXF4, TCGEN05_SCALE_QUALIFIER_VEC_2X, 103);
+                  TCGEN05_SCALE_FORMAT_UE8M0),
+      1, TCGEN05_MMA_KIND_MXF4, TCGEN05_SCALE_QUALIFIER_VEC_2X, 100);
   EXPECT_EQ(vec2.scale_vec, 2u);
   auto vec4 = tcgen05_decode_block_scaled_mma_descriptor(
       block_idesc(64, TCGEN05_MXF4_FORMAT_E2M1, TCGEN05_MXF4_FORMAT_E2M1,
-                  TCGEN05_SCALE_FORMAT_UE4M3, 0, 0, true),
-      1, TCGEN05_MMA_KIND_MXF4NVF4, TCGEN05_SCALE_QUALIFIER_VEC_4X, 103);
+                  TCGEN05_SCALE_FORMAT_UE4M3),
+      1, TCGEN05_MMA_KIND_MXF4NVF4, TCGEN05_SCALE_QUALIFIER_VEC_4X, 100);
   EXPECT_EQ(vec4.scale_vec, 4u);
   // K=64 regressions: block32 -> 2X, block16 -> 4X.
   auto k64 = tcgen05_decode_block_scaled_mma_descriptor(

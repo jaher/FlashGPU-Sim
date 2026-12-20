@@ -66,7 +66,7 @@ __device__ __forceinline__ void drain_d(uint32_t taddr, float *out,
 }
 
 __global__ void cta_pair_dense_kernel(float *out) {
-#if __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) __half a_half[128 * 16];
   __shared__ __align__(1024) __half b_half[16 * 16];
   __shared__ uint64_t mbar;
@@ -128,7 +128,7 @@ __global__ void cta_pair_dense_kernel(float *out) {
 
 __global__ void sparse_single_cta_kernel(const uint32_t *meta_words,
                                          float *out) {
-#if __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
   __shared__ __align__(1024) __half a_packed[128 * 16];
   __shared__ __align__(1024) __half b[32 * 32];
   __shared__ __align__(1024) uint32_t meta_smem[128 * 4];

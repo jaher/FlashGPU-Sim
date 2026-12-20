@@ -1669,6 +1669,20 @@ static cudaError_t add_node_params(cudaGraphNode_t *pGraphNode,
   }
 }
 
+// CUDA 13 made the edge-data (_v2) spellings the unversioned graph
+// ABI; export the signature matching the toolkit (see also
+// cudaMemPrefetchAsync/cudaMemAdvise in cuda_runtime_api.cc).
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphAddNode(
+    cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
+    const cudaGraphNode_t *pDependencies,
+    const cudaGraphEdgeData *dependencyData, size_t numDependencies,
+    struct cudaGraphNodeParams *nodeParams) {
+  (void)dependencyData;
+  return add_node_params(pGraphNode, graph, pDependencies, numDependencies,
+                         nodeParams);
+}
+#else
 __host__ cudaError_t CUDARTAPI cudaGraphAddNode(
     cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
     const cudaGraphNode_t *pDependencies, size_t numDependencies,
@@ -1676,6 +1690,7 @@ __host__ cudaError_t CUDARTAPI cudaGraphAddNode(
   return add_node_params(pGraphNode, graph, pDependencies, numDependencies,
                          nodeParams);
 }
+#endif
 
 __host__ cudaError_t CUDARTAPI cudaGraphAddNode_v2(
     cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
@@ -2065,12 +2080,22 @@ static cudaError_t get_edges(cudaGraph_t graph, cudaGraphNode_t *from,
   return g_last_cudaError = cudaSuccess;
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphGetEdges(
+    cudaGraph_t graph, cudaGraphNode_t *from, cudaGraphNode_t *to,
+    cudaGraphEdgeData *edgeData, size_t *numEdges) {
+  if (edgeData && numEdges)
+    memset(edgeData, 0, *numEdges * sizeof(cudaGraphEdgeData));
+  return get_edges(graph, from, to, numEdges);
+}
+#else
 __host__ cudaError_t CUDARTAPI cudaGraphGetEdges(cudaGraph_t graph,
                                                  cudaGraphNode_t *from,
                                                  cudaGraphNode_t *to,
                                                  size_t *numEdges) {
   return get_edges(graph, from, to, numEdges);
 }
+#endif
 
 __host__ cudaError_t CUDARTAPI cudaGraphGetEdges_v2(
     cudaGraph_t graph, cudaGraphNode_t *from, cudaGraphNode_t *to,
@@ -2090,22 +2115,37 @@ __host__ cudaError_t CUDARTAPI cudaGraphNodeGetType(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
-    cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
-    size_t *pNumDependencies) {
+static cudaError_t get_dependencies(cudaGraphNode_t node,
+                                    cudaGraphNode_t *pDependencies,
+                                    size_t *pNumDependencies) {
   std::lock_guard<std::mutex> guard(registry().lock);
   Node *n = as_node(node);
   if (!valid_node(n)) return g_last_cudaError = cudaErrorInvalidValue;
   return list_nodes(n->deps, pDependencies, pNumDependencies);
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
+    cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
+    cudaGraphEdgeData *edgeData, size_t *pNumDependencies) {
+  if (edgeData && pNumDependencies)
+    memset(edgeData, 0, *pNumDependencies * sizeof(cudaGraphEdgeData));
+  return get_dependencies(node, pDependencies, pNumDependencies);
+}
+#else
+__host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
+    cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
+    size_t *pNumDependencies) {
+  return get_dependencies(node, pDependencies, pNumDependencies);
+}
+#endif
+
 __host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies_v2(
     cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
     cudaGraphEdgeData *edgeData, size_t *pNumDependencies) {
   if (edgeData && pNumDependencies)
     memset(edgeData, 0, *pNumDependencies * sizeof(cudaGraphEdgeData));
-  return cudaGraphNodeGetDependencies(node, pDependencies,
-                                      pNumDependencies);
+  return get_dependencies(node, pDependencies, pNumDependencies);
 }
 
 static cudaError_t get_dependent_nodes(cudaGraphNode_t node,
@@ -2122,11 +2162,21 @@ static cudaError_t get_dependent_nodes(cudaGraphNode_t node,
   return list_nodes(dependents, out, num_out);
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes(
+    cudaGraphNode_t node, cudaGraphNode_t *pDependentNodes,
+    cudaGraphEdgeData *edgeData, size_t *pNumDependentNodes) {
+  if (edgeData && pNumDependentNodes)
+    memset(edgeData, 0, *pNumDependentNodes * sizeof(cudaGraphEdgeData));
+  return get_dependent_nodes(node, pDependentNodes, pNumDependentNodes);
+}
+#else
 __host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes(
     cudaGraphNode_t node, cudaGraphNode_t *pDependentNodes,
     size_t *pNumDependentNodes) {
   return get_dependent_nodes(node, pDependentNodes, pNumDependentNodes);
 }
+#endif
 
 __host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependentNodes_v2(
     cudaGraphNode_t node, cudaGraphNode_t *pDependentNodes,
@@ -2168,11 +2218,21 @@ static cudaError_t add_dependencies(cudaGraph_t graph,
   return g_last_cudaError = cudaSuccess;
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphAddDependencies(
+    cudaGraph_t graph, const cudaGraphNode_t *from,
+    const cudaGraphNode_t *to, const cudaGraphEdgeData *edgeData,
+    size_t numDependencies) {
+  (void)edgeData;
+  return add_dependencies(graph, from, to, numDependencies, true);
+}
+#else
 __host__ cudaError_t CUDARTAPI cudaGraphAddDependencies(
     cudaGraph_t graph, const cudaGraphNode_t *from,
     const cudaGraphNode_t *to, size_t numDependencies) {
   return add_dependencies(graph, from, to, numDependencies, true);
 }
+#endif
 
 __host__ cudaError_t CUDARTAPI cudaGraphAddDependencies_v2(
     cudaGraph_t graph, const cudaGraphNode_t *from,
@@ -2182,11 +2242,21 @@ __host__ cudaError_t CUDARTAPI cudaGraphAddDependencies_v2(
   return add_dependencies(graph, from, to, numDependencies, true);
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+__host__ cudaError_t CUDARTAPI cudaGraphRemoveDependencies(
+    cudaGraph_t graph, const cudaGraphNode_t *from,
+    const cudaGraphNode_t *to, const cudaGraphEdgeData *edgeData,
+    size_t numDependencies) {
+  (void)edgeData;
+  return add_dependencies(graph, from, to, numDependencies, false);
+}
+#else
 __host__ cudaError_t CUDARTAPI cudaGraphRemoveDependencies(
     cudaGraph_t graph, const cudaGraphNode_t *from,
     const cudaGraphNode_t *to, size_t numDependencies) {
   return add_dependencies(graph, from, to, numDependencies, false);
 }
+#endif
 
 __host__ cudaError_t CUDARTAPI cudaGraphRemoveDependencies_v2(
     cudaGraph_t graph, const cudaGraphNode_t *from,
@@ -3757,9 +3827,9 @@ static CUresult drv_add_node_params(CUgraphNode *phGraphNode, CUgraph hGraph,
           nodeParams->conditional.type);
       params.conditional.size = nodeParams->conditional.size;
       cudaGraphNode_t node = nullptr;
-      CUresult result = map_error(cudaGraphAddNode(
-          &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
-          &params));
+      CUresult result = map_error(cudaGraphAddNode_v2(
+          &node, rt_graph(hGraph), rt_deps(dependencies), nullptr,
+          numDependencies, &params));
       if (result == CUDA_SUCCESS) {
         nodeParams->conditional.phGraph_out =
             reinterpret_cast<CUgraph *>(params.conditional.phGraph_out);
@@ -3780,13 +3850,41 @@ static CUresult drv_add_node_params(CUgraphNode *phGraphNode, CUgraph hGraph,
   }
 }
 
+static CUresult drv_graph_add_node(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                   const CUgraphNode *dependencies,
+                                   size_t numDependencies,
+                                   GraphNodeParams *nodeParams) {
+  return drv_add_node_params(phGraphNode, hGraph, dependencies,
+                             numDependencies, nodeParams);
+}
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+// Vendored cuda_api.h declares the pre-13 forms; export the
+// edge-data form under the public symbol with an asm label.
+extern "C" CUresult CUDAAPI cuGraphAddNode_edge_data(
+    CUgraphNode *phGraphNode, CUgraph hGraph,
+    const CUgraphNode *dependencies, const EdgeData *dependencyData,
+    size_t numDependencies, GraphNodeParams *nodeParams)
+    __asm__("cuGraphAddNode");
+extern "C" CUresult CUDAAPI cuGraphAddNode_edge_data(
+    CUgraphNode *phGraphNode, CUgraph hGraph,
+    const CUgraphNode *dependencies, const EdgeData *dependencyData,
+    size_t numDependencies, GraphNodeParams *nodeParams) {
+  CUresult edges = check_edge_data(
+      dependencyData, numDependencies,
+      "cuGraphAddNode: non-default dependency ports are not supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return drv_graph_add_node(phGraphNode, hGraph, dependencies,
+                            numDependencies, nodeParams);
+}
+#else
 CUresult CUDAAPI cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                                 const CUgraphNode *dependencies,
                                 size_t numDependencies,
                                 GraphNodeParams *nodeParams) {
-  return drv_add_node_params(phGraphNode, hGraph, dependencies, numDependencies,
-                         nodeParams);
+  return drv_graph_add_node(phGraphNode, hGraph, dependencies,
+                            numDependencies, nodeParams);
 }
+#endif
 CUresult CUDAAPI cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
                                    const CUgraphNode *dependencies,
                                    const EdgeData *dependencyData,
@@ -4112,18 +4210,18 @@ CUresult CUDAAPI cuGraphGetRootNodes(CUgraph hGraph, CUgraphNode *rootNodes,
       rt_graph(hGraph), reinterpret_cast<cudaGraphNode_t *>(rootNodes),
       numRootNodes));
 }
-CUresult CUDAAPI cuGraphGetEdges(CUgraph hGraph, CUgraphNode *from,
+static CUresult drv_cu_graph_get_edges(CUgraph hGraph, CUgraphNode *from,
                                  CUgraphNode *to, size_t *numEdges) {
-  return map_error(cudaGraphGetEdges(
+  return map_error(cudaGraphGetEdges_v2(
       rt_graph(hGraph), reinterpret_cast<cudaGraphNode_t *>(from),
-      reinterpret_cast<cudaGraphNode_t *>(to), numEdges));
+      reinterpret_cast<cudaGraphNode_t *>(to), nullptr, numEdges));
 }
 CUresult CUDAAPI cuGraphGetEdges_v2(CUgraph hGraph, CUgraphNode *from,
                                     CUgraphNode *to, EdgeData *edgeData,
                                     size_t *numEdges) {
   if (edgeData && numEdges)
     memset(edgeData, 0, *numEdges * sizeof(EdgeData));
-  return cuGraphGetEdges(hGraph, from, to, numEdges);
+  return drv_cu_graph_get_edges(hGraph, from, to, numEdges);
 }
 CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode hNode,
                                     CUgraphNodeType *type) {
@@ -4134,12 +4232,12 @@ CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode hNode,
     *type = static_cast<CUgraphNodeType>(drv_node_type(rt_type));
   return result;
 }
-CUresult CUDAAPI cuGraphNodeGetDependencies(CUgraphNode hNode,
+static CUresult drv_cu_graph_node_get_dependencies(CUgraphNode hNode,
                                             CUgraphNode *dependencies,
                                             size_t *numDependencies) {
-  return map_error(cudaGraphNodeGetDependencies(
+  return map_error(cudaGraphNodeGetDependencies_v2(
       rt_node(hNode), reinterpret_cast<cudaGraphNode_t *>(dependencies),
-      numDependencies));
+      nullptr, numDependencies));
 }
 CUresult CUDAAPI cuGraphNodeGetDependencies_v2(CUgraphNode hNode,
                                                CUgraphNode *dependencies,
@@ -4147,14 +4245,15 @@ CUresult CUDAAPI cuGraphNodeGetDependencies_v2(CUgraphNode hNode,
                                                size_t *numDependencies) {
   if (edgeData && numDependencies)
     memset(edgeData, 0, *numDependencies * sizeof(EdgeData));
-  return cuGraphNodeGetDependencies(hNode, dependencies, numDependencies);
+  return drv_cu_graph_node_get_dependencies(hNode, dependencies,
+                                            numDependencies);
 }
-CUresult CUDAAPI cuGraphNodeGetDependentNodes(CUgraphNode hNode,
+static CUresult drv_cu_graph_node_get_dependent_nodes(CUgraphNode hNode,
                                               CUgraphNode *dependentNodes,
                                               size_t *numDependentNodes) {
-  return map_error(cudaGraphNodeGetDependentNodes(
+  return map_error(cudaGraphNodeGetDependentNodes_v2(
       rt_node(hNode), reinterpret_cast<cudaGraphNode_t *>(dependentNodes),
-      numDependentNodes));
+      nullptr, numDependentNodes));
 }
 CUresult CUDAAPI cuGraphNodeGetDependentNodes_v2(CUgraphNode hNode,
                                                  CUgraphNode *dependentNodes,
@@ -4162,15 +4261,16 @@ CUresult CUDAAPI cuGraphNodeGetDependentNodes_v2(CUgraphNode hNode,
                                                  size_t *numDependentNodes) {
   if (edgeData && numDependentNodes)
     memset(edgeData, 0, *numDependentNodes * sizeof(EdgeData));
-  return cuGraphNodeGetDependentNodes(hNode, dependentNodes,
-                                      numDependentNodes);
+  return drv_cu_graph_node_get_dependent_nodes(hNode, dependentNodes,
+                                               numDependentNodes);
 }
-CUresult CUDAAPI cuGraphAddDependencies(CUgraph hGraph,
+static CUresult drv_cu_graph_add_dependencies(CUgraph hGraph,
                                         const CUgraphNode *from,
                                         const CUgraphNode *to,
                                         size_t numDependencies) {
-  return map_error(cudaGraphAddDependencies(
-      rt_graph(hGraph), rt_deps(from), rt_deps(to), numDependencies));
+  return map_error(cudaGraphAddDependencies_v2(
+      rt_graph(hGraph), rt_deps(from), rt_deps(to), nullptr,
+      numDependencies));
 }
 CUresult CUDAAPI cuGraphAddDependencies_v2(CUgraph hGraph,
                                            const CUgraphNode *from,
@@ -4182,14 +4282,15 @@ CUresult CUDAAPI cuGraphAddDependencies_v2(CUgraph hGraph,
       "cuGraphAddDependencies: non-default dependency ports are not "
       "supported");
   if (edges != CUDA_SUCCESS) return edges;
-  return cuGraphAddDependencies(hGraph, from, to, numDependencies);
+  return drv_cu_graph_add_dependencies(hGraph, from, to, numDependencies);
 }
-CUresult CUDAAPI cuGraphRemoveDependencies(CUgraph hGraph,
+static CUresult drv_cu_graph_remove_dependencies(CUgraph hGraph,
                                            const CUgraphNode *from,
                                            const CUgraphNode *to,
                                            size_t numDependencies) {
-  return map_error(cudaGraphRemoveDependencies(
-      rt_graph(hGraph), rt_deps(from), rt_deps(to), numDependencies));
+  return map_error(cudaGraphRemoveDependencies_v2(
+      rt_graph(hGraph), rt_deps(from), rt_deps(to), nullptr,
+      numDependencies));
 }
 CUresult CUDAAPI cuGraphRemoveDependencies_v2(CUgraph hGraph,
                                               const CUgraphNode *from,
@@ -4201,8 +4302,88 @@ CUresult CUDAAPI cuGraphRemoveDependencies_v2(CUgraph hGraph,
       "cuGraphRemoveDependencies: non-default dependency ports are "
       "not supported");
   if (edges != CUDA_SUCCESS) return edges;
-  return cuGraphRemoveDependencies(hGraph, from, to, numDependencies);
+  return drv_cu_graph_remove_dependencies(hGraph, from, to,
+                                          numDependencies);
 }
+
+// Unversioned driver graph edge-data ABI (CUDA 13) / pre-13 forms.
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+extern "C" CUresult CUDAAPI cuGraphGetEdges_edge_data(
+    CUgraph hGraph, CUgraphNode *from, CUgraphNode *to, EdgeData *edgeData,
+    size_t *numEdges) __asm__("cuGraphGetEdges");
+extern "C" CUresult CUDAAPI cuGraphGetEdges_edge_data(
+    CUgraph hGraph, CUgraphNode *from, CUgraphNode *to, EdgeData *edgeData,
+    size_t *numEdges) {
+  return cuGraphGetEdges_v2(hGraph, from, to, edgeData, numEdges);
+}
+extern "C" CUresult CUDAAPI cuGraphNodeGetDependencies_edge_data(
+    CUgraphNode hNode, CUgraphNode *dependencies, EdgeData *edgeData,
+    size_t *numDependencies) __asm__("cuGraphNodeGetDependencies");
+extern "C" CUresult CUDAAPI cuGraphNodeGetDependencies_edge_data(
+    CUgraphNode hNode, CUgraphNode *dependencies, EdgeData *edgeData,
+    size_t *numDependencies) {
+  return cuGraphNodeGetDependencies_v2(hNode, dependencies, edgeData,
+                                       numDependencies);
+}
+extern "C" CUresult CUDAAPI cuGraphNodeGetDependentNodes_edge_data(
+    CUgraphNode hNode, CUgraphNode *dependentNodes, EdgeData *edgeData,
+    size_t *numDependentNodes) __asm__("cuGraphNodeGetDependentNodes");
+extern "C" CUresult CUDAAPI cuGraphNodeGetDependentNodes_edge_data(
+    CUgraphNode hNode, CUgraphNode *dependentNodes, EdgeData *edgeData,
+    size_t *numDependentNodes) {
+  return cuGraphNodeGetDependentNodes_v2(hNode, dependentNodes, edgeData,
+                                         numDependentNodes);
+}
+extern "C" CUresult CUDAAPI cuGraphAddDependencies_edge_data(
+    CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to,
+    const EdgeData *edgeData, size_t numDependencies)
+    __asm__("cuGraphAddDependencies");
+extern "C" CUresult CUDAAPI cuGraphAddDependencies_edge_data(
+    CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to,
+    const EdgeData *edgeData, size_t numDependencies) {
+  return cuGraphAddDependencies_v2(hGraph, from, to, edgeData,
+                                   numDependencies);
+}
+extern "C" CUresult CUDAAPI cuGraphRemoveDependencies_edge_data(
+    CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to,
+    const EdgeData *edgeData, size_t numDependencies)
+    __asm__("cuGraphRemoveDependencies");
+extern "C" CUresult CUDAAPI cuGraphRemoveDependencies_edge_data(
+    CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to,
+    const EdgeData *edgeData, size_t numDependencies) {
+  return cuGraphRemoveDependencies_v2(hGraph, from, to, edgeData,
+                                      numDependencies);
+}
+#else
+CUresult CUDAAPI cuGraphGetEdges(CUgraph hGraph, CUgraphNode *from,
+                                 CUgraphNode *to, size_t *numEdges) {
+  return drv_cu_graph_get_edges(hGraph, from, to, numEdges);
+}
+CUresult CUDAAPI cuGraphNodeGetDependencies(CUgraphNode hNode,
+                                            CUgraphNode *dependencies,
+                                            size_t *numDependencies) {
+  return drv_cu_graph_node_get_dependencies(hNode, dependencies,
+                                            numDependencies);
+}
+CUresult CUDAAPI cuGraphNodeGetDependentNodes(CUgraphNode hNode,
+                                              CUgraphNode *dependentNodes,
+                                              size_t *numDependentNodes) {
+  return drv_cu_graph_node_get_dependent_nodes(hNode, dependentNodes,
+                                               numDependentNodes);
+}
+CUresult CUDAAPI cuGraphAddDependencies(CUgraph hGraph,
+                                        const CUgraphNode *from,
+                                        const CUgraphNode *to,
+                                        size_t numDependencies) {
+  return drv_cu_graph_add_dependencies(hGraph, from, to, numDependencies);
+}
+CUresult CUDAAPI cuGraphRemoveDependencies(CUgraph hGraph,
+                                           const CUgraphNode *from,
+                                           const CUgraphNode *to,
+                                           size_t numDependencies) {
+  return drv_cu_graph_remove_dependencies(hGraph, from, to, numDependencies);
+}
+#endif
 
 // -- Instantiation / executable graphs --------------------------------------
 

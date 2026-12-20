@@ -11,10 +11,76 @@
 
 #include <cstdint>
 
+// The cudaCG* entry points are __cudart_builtin__ device functions
+// normally supplied by cudadevrt, which needs relocatable device
+// code; without it ptxas rejects the test with "Unresolved extern
+// function 'cudaCGGetIntrinsicHandle'".  Provide definitions so the
+// PTX contains a named call the simulator intercepts by name (see
+// gpgpusim_cuda_device_remainder); the bodies mirror the modeled
+// semantics -- grid-scope handle/size/rank, fail-closed synchronize
+// -- if they ever execute directly.  The empty volatile asm keeps
+// the compiler from const-folding the call away or stripping the
+// parameters the simulator reads.
+__device__ __noinline__ unsigned long long cudaCGGetIntrinsicHandle(
+    enum cudaCGScope scope) {
+  unsigned long long handle = scope == cudaCGScopeGrid ? 1 : 0;
+  asm volatile("" : "+l"(handle) : "r"((unsigned int)scope));
+  return handle;
+}
+
+__device__ __noinline__ cudaError_t cudaCGGetSize(unsigned int *num_threads,
+                                                  unsigned int *num_grids,
+                                                  unsigned long long handle) {
+  *num_threads = gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y *
+                 blockDim.z;
+  *num_grids = 1;
+  cudaError_t error = handle == 1 ? cudaSuccess : cudaErrorInvalidValue;
+  asm volatile("" : "+r"((int &)error) : "l"(handle), "l"(num_threads),
+               "l"(num_grids));
+  return error;
+}
+
+__device__ __noinline__ cudaError_t cudaCGGetRank(unsigned int *thread_rank,
+                                                  unsigned int *grid_rank,
+                                                  unsigned long long handle) {
+  unsigned int block_rank =
+      (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+  unsigned int local_rank =
+      (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
+  *thread_rank =
+      block_rank * (blockDim.x * blockDim.y * blockDim.z) + local_rank;
+  *grid_rank = 0;
+  cudaError_t error = handle == 1 ? cudaSuccess : cudaErrorInvalidValue;
+  asm volatile("" : "+r"((int &)error) : "l"(handle), "l"(thread_rank),
+               "l"(grid_rank));
+  return error;
+}
+
+__device__ __noinline__ cudaError_t cudaCGSynchronize(
+    unsigned long long handle, unsigned int flags) {
+  cudaError_t error = (cudaError_t)801;  // cudaErrorNotSupported
+  asm volatile("" : "+r"((int &)error) : "l"(handle), "r"(flags));
+  return error;
+}
+
+__device__ __noinline__ cudaError_t cudaCGSynchronizeGrid(
+    unsigned long long handle, unsigned int flags) {
+  cudaError_t error = (cudaError_t)801;  // cudaErrorNotSupported
+  asm volatile("" : "+r"((int &)error) : "l"(handle), "r"(flags));
+  return error;
+}
+
 namespace {
 
+// Volatile so the compiler cannot const-fold the scope argument
+// away: with a constant scope it strips the parameter entirely and
+// emits `call.uni (retval), cudaCGGetIntrinsicHandle, ( );`, which
+// the simulator PTX parser does not accept.
+__device__ volatile int g_cg_scope = cudaCGScopeGrid;
+
 __global__ void cg_query_kernel(uint32_t *output) {
-  unsigned long long handle = cudaCGGetIntrinsicHandle(cudaCGScopeGrid);
+  unsigned long long handle =
+      cudaCGGetIntrinsicHandle((enum cudaCGScope)g_cg_scope);
   unsigned int num_threads = 0, num_grids = 0;
   cudaError_t size_error = cudaCGGetSize(&num_threads, &num_grids, handle);
   unsigned int thread_rank = 0, grid_rank = 0;

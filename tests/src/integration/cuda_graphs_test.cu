@@ -11,6 +11,95 @@
 
 namespace {
 
+// CUDA 13 made the edge-data (_v2) spellings the unversioned graph
+// ABI for AddNode/GetEdges/NodeGetDependencies/
+// NodeGetDependentNodes/AddDependencies/RemoveDependencies (runtime
+// and driver).  Spell both through helpers.
+cudaError_t graph_add_node(cudaGraphNode_t *node, cudaGraph_t graph,
+                           const cudaGraphNode_t *deps, size_t num_deps,
+                           cudaGraphNodeParams *params) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  return cudaGraphAddNode(node, graph, deps, nullptr, num_deps, params);
+#else
+  return cudaGraphAddNode(node, graph, deps, num_deps, params);
+#endif
+}
+cudaError_t graph_get_edges(cudaGraph_t graph, cudaGraphNode_t *from,
+                            cudaGraphNode_t *to, size_t *num_edges) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  return cudaGraphGetEdges(graph, from, to, nullptr, num_edges);
+#else
+  return cudaGraphGetEdges(graph, from, to, num_edges);
+#endif
+}
+cudaError_t graph_node_deps(cudaGraphNode_t node, cudaGraphNode_t *deps,
+                            size_t *num_deps) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  return cudaGraphNodeGetDependencies(node, deps, nullptr, num_deps);
+#else
+  return cudaGraphNodeGetDependencies(node, deps, num_deps);
+#endif
+}
+cudaError_t graph_add_deps(cudaGraph_t graph, const cudaGraphNode_t *from,
+                           const cudaGraphNode_t *to, size_t num_deps) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+  return cudaGraphAddDependencies(graph, from, to, nullptr, num_deps);
+#else
+  return cudaGraphAddDependencies(graph, from, to, num_deps);
+#endif
+}
+CUresult drv_graph_get_edges(CUgraph graph, CUgraphNode *from,
+                             CUgraphNode *to, size_t *num_edges) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphGetEdges(graph, from, to, nullptr, num_edges);
+#else
+  return cuGraphGetEdges(graph, from, to, num_edges);
+#endif
+}
+CUresult drv_graph_node_deps(CUgraphNode node, CUgraphNode *deps,
+                             size_t *num_deps) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphNodeGetDependencies(node, deps, nullptr, num_deps);
+#else
+  return cuGraphNodeGetDependencies(node, deps, num_deps);
+#endif
+}
+CUresult drv_graph_node_dependents(CUgraphNode node, CUgraphNode *deps,
+                                   size_t *num_deps) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphNodeGetDependentNodes(node, deps, nullptr, num_deps);
+#else
+  return cuGraphNodeGetDependentNodes(node, deps, num_deps);
+#endif
+}
+CUresult drv_graph_add_deps(CUgraph graph, const CUgraphNode *from,
+                            const CUgraphNode *to,
+                            const CUgraphEdgeData *edge, size_t num_deps) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphAddDependencies(graph, from, to, edge, num_deps);
+#else
+  return cuGraphAddDependencies_v2(graph, from, to, edge, num_deps);
+#endif
+}
+CUresult drv_graph_remove_deps(CUgraph graph, const CUgraphNode *from,
+                               const CUgraphNode *to,
+                               const CUgraphEdgeData *edge, size_t num_deps) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphRemoveDependencies(graph, from, to, edge, num_deps);
+#else
+  return cuGraphRemoveDependencies_v2(graph, from, to, edge, num_deps);
+#endif
+}
+CUresult drv_graph_add_node(CUgraphNode *node, CUgraph graph,
+                            const CUgraphNode *deps, size_t num_deps,
+                            CUgraphNodeParams *params) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  return cuGraphAddNode(node, graph, deps, nullptr, num_deps, params);
+#else
+  return cuGraphAddNode(node, graph, deps, num_deps, params);
+#endif
+}
+
 __global__ void add_kernel(int *data, int delta, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) data[i] += delta;
@@ -64,7 +153,7 @@ cudaError_t add_conditional_node(cudaGraph_t graph, cudaGraphNode_t *node,
   params.conditional.type = type;
   params.conditional.size = size;
   cudaError_t error =
-      cudaGraphAddNode(node, graph, deps, num_deps, &params);
+      graph_add_node(node, graph, deps, num_deps, &params);
   if (params_out) *params_out = params;
   return error;
 }
@@ -161,12 +250,12 @@ TEST(CudaGraphs, CaptureInstantiateRepeatedLaunch) {
     ASSERT_EQ(cudaGraphNodeGetType(nodes[i], &type), cudaSuccess);
     EXPECT_EQ(type, expected_types[i]) << "node " << i;
     size_t num_deps = 0;
-    ASSERT_EQ(cudaGraphNodeGetDependencies(nodes[i], nullptr, &num_deps),
+    ASSERT_EQ(graph_node_deps(nodes[i], nullptr, &num_deps),
               cudaSuccess);
     EXPECT_EQ(num_deps, i == 0 ? 0u : 1u) << "node " << i;
   }
   size_t num_edges = 0;
-  ASSERT_EQ(cudaGraphGetEdges(graph, nullptr, nullptr, &num_edges),
+  ASSERT_EQ(graph_get_edges(graph, nullptr, nullptr, &num_edges),
             cudaSuccess);
   EXPECT_EQ(num_edges, 4u);
 
@@ -231,7 +320,7 @@ TEST(CudaGraphs, ManualGraphDependenciesAndExecUpdate) {
             cudaSuccess);
 
   // A dependency back from the last node to the first would cycle.
-  EXPECT_NE(cudaGraphAddDependencies(graph, &add_node, &scale_node, 1),
+  EXPECT_NE(graph_add_deps(graph, &add_node, &scale_node, 1),
             cudaSuccess);
   size_t num_roots = 0;
   ASSERT_EQ(cudaGraphGetRootNodes(graph, nullptr, &num_roots), cudaSuccess);
@@ -411,7 +500,7 @@ TEST(CudaGraphs, UnsupportedNodesAndCaptureInvalidation) {
   // A conditional node without a valid handle is rejected.
   cudaGraphNodeParams conditional{};
   conditional.type = cudaGraphNodeTypeConditional;
-  EXPECT_EQ(cudaGraphAddNode(&node, graph, nullptr, 0, &conditional),
+  EXPECT_EQ(graph_add_node(&node, graph, nullptr, 0, &conditional),
             cudaErrorInvalidValue);
   cudaMemAllocNodeParams alloc_params{};
   EXPECT_EQ(cudaGraphAddMemAllocNode(&node, graph, nullptr, 0,
@@ -1017,20 +1106,18 @@ TEST(CudaGraphs, DriverManualGraphLaunchAndUpdate) {
   ASSERT_EQ(cuGraphGetRootNodes(graph, nullptr, &num_roots), CUDA_SUCCESS);
   EXPECT_EQ(num_roots, 1u);
   size_t num_edges = 0;
-  ASSERT_EQ(cuGraphGetEdges(graph, nullptr, nullptr, &num_edges),
+  ASSERT_EQ(drv_graph_get_edges(graph, nullptr, nullptr, &num_edges),
             CUDA_SUCCESS);
   EXPECT_EQ(num_edges, 3u);
   CUgraphNodeType type;
   ASSERT_EQ(cuGraphNodeGetType(kernel_node, &type), CUDA_SUCCESS);
   EXPECT_EQ(type, CU_GRAPH_NODE_TYPE_KERNEL);
   size_t num_deps = 0;
-  ASSERT_EQ(cuGraphNodeGetDependencies(kernel_node, nullptr, nullptr,
-                                       &num_deps),
+  ASSERT_EQ(drv_graph_node_deps(kernel_node, nullptr, &num_deps),
             CUDA_SUCCESS);
   EXPECT_EQ(num_deps, 1u);
   size_t num_dependents = 0;
-  ASSERT_EQ(cuGraphNodeGetDependentNodes(kernel_node, nullptr, nullptr,
-                                         &num_dependents),
+  ASSERT_EQ(drv_graph_node_dependents(kernel_node, nullptr, &num_dependents),
             CUDA_SUCCESS);
   EXPECT_EQ(num_dependents, 1u);
 
@@ -1220,11 +1307,11 @@ TEST(CudaGraphs, DriverFailClosedUserObjectsAndConditional) {
   ASSERT_EQ(cuGraphAddEmptyNode(&empty_b, graph, nullptr, 0), CUDA_SUCCESS);
   CUgraphEdgeData edge{};
   edge.from_port = 1;  // programmatic-completion port
-  EXPECT_EQ(cuGraphAddDependencies(graph, &empty_a, &empty_b, &edge, 1),
+  EXPECT_EQ(drv_graph_add_deps(graph, &empty_a, &empty_b, &edge, 1),
             CUDA_ERROR_NOT_SUPPORTED);
-  ASSERT_EQ(cuGraphAddDependencies(graph, &empty_a, &empty_b, nullptr, 1),
+  ASSERT_EQ(drv_graph_add_deps(graph, &empty_a, &empty_b, nullptr, 1),
             CUDA_SUCCESS);
-  ASSERT_EQ(cuGraphRemoveDependencies(graph, &empty_a, &empty_b, nullptr, 1),
+  ASSERT_EQ(drv_graph_remove_deps(graph, &empty_a, &empty_b, nullptr, 1),
             CUDA_SUCCESS);
 
   // User object: destroy callback fires when the graph's reference
@@ -1252,7 +1339,7 @@ TEST(CudaGraphs, DriverFailClosedUserObjectsAndConditional) {
   cond_params.conditional.type = CU_GRAPH_COND_TYPE_IF;
   cond_params.conditional.size = 1;
   CUgraphNode cond_node = nullptr;
-  ASSERT_EQ(cuGraphAddNode(&cond_node, graph, &empty_b, 1, &cond_params),
+  ASSERT_EQ(drv_graph_add_node(&cond_node, graph, &empty_b, 1, &cond_params),
             CUDA_SUCCESS);
   ASSERT_NE(cond_params.conditional.phGraph_out, nullptr);
   CUgraph body = cond_params.conditional.phGraph_out[0];

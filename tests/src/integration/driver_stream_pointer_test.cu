@@ -21,6 +21,35 @@ void stream_callback(CUstream, CUresult status, void *user_data) {
   EXPECT_EQ(status, CUDA_SUCCESS);
   *static_cast<int *>(user_data) += 1;
 }
+
+// CUDA 13 replaced the CUdevice forms of cuMemAdvise and
+// cuMemPrefetchAsync with CUmemLocation forms; spell both through
+// helpers so the test builds against either toolkit.
+CUresult mem_advise(CUdeviceptr ptr, size_t count, CUmem_advise advice,
+                    int device) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  CUmemLocation location{};
+  location.type = device == -1 ? CU_MEM_LOCATION_TYPE_HOST
+                               : CU_MEM_LOCATION_TYPE_DEVICE;
+  location.id = device == -1 ? 0 : device;
+  return cuMemAdvise(ptr, count, advice, location);
+#else
+  return cuMemAdvise(ptr, count, advice, device);
+#endif
+}
+
+CUresult mem_prefetch(CUdeviceptr ptr, size_t count, int device,
+                      CUstream stream) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 13000)
+  CUmemLocation location{};
+  location.type = device == -1 ? CU_MEM_LOCATION_TYPE_HOST
+                               : CU_MEM_LOCATION_TYPE_DEVICE;
+  location.id = device == -1 ? 0 : device;
+  return cuMemPrefetchAsync(ptr, count, location, 0, stream);
+#else
+  return cuMemPrefetchAsync(ptr, count, device, stream);
+#endif
+}
 }  // namespace
 
 TEST(DriverStreamPointerTest, HostRegisterAndPointerAttributes) {
@@ -75,13 +104,13 @@ TEST(DriverStreamPointerTest, HostRegisterAndPointerAttributes) {
 TEST(DriverStreamPointerTest, AdviceAndPrefetchReadback) {
   int *dev = nullptr;
   ASSERT_EQ(cudaMalloc(&dev, 64), cudaSuccess);
-  ASSERT_EQ(cuMemAdvise((CUdeviceptr)dev, 64, CU_MEM_ADVISE_SET_READ_MOSTLY,
+  ASSERT_EQ(mem_advise((CUdeviceptr)dev, 64, CU_MEM_ADVISE_SET_READ_MOSTLY,
                         0),
             CUDA_SUCCESS);
-  ASSERT_EQ(cuMemAdvise((CUdeviceptr)dev, 64,
+  ASSERT_EQ(mem_advise((CUdeviceptr)dev, 64,
                         CU_MEM_ADVISE_SET_PREFERRED_LOCATION, 0),
             CUDA_SUCCESS);
-  ASSERT_EQ(cuMemPrefetchAsync((CUdeviceptr)dev, 64, 0, nullptr),
+  ASSERT_EQ(mem_prefetch((CUdeviceptr)dev, 64, 0, nullptr),
             CUDA_SUCCESS);
   int read_mostly = 0, preferred = -9, last_prefetch = -9;
   CUmem_range_attribute attrs[] = {
@@ -96,7 +125,7 @@ TEST(DriverStreamPointerTest, AdviceAndPrefetchReadback) {
   EXPECT_EQ(read_mostly, 1);
   EXPECT_EQ(preferred, 0);
   EXPECT_EQ(last_prefetch, 0);
-  EXPECT_EQ(cuMemAdvise((CUdeviceptr)dev, 64, CU_MEM_ADVISE_SET_READ_MOSTLY, 7),
+  EXPECT_EQ(mem_advise((CUdeviceptr)dev, 64, CU_MEM_ADVISE_SET_READ_MOSTLY, 7),
             CUDA_ERROR_INVALID_DEVICE);
   cudaFree(dev);
 }

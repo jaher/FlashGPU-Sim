@@ -51,7 +51,7 @@ int cuCheckpointOperationComplete(void *handle) {
 
 namespace {
 
-// atom/red .noftz.f32 and .v2.f32 forms require a CUDA 12.9+ assembler.
+// Policy/atom kernel; .noftz forms are unit-covered (see below).
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12090
 #define TEST_POLICY_ATOM 1
 #endif
@@ -81,29 +81,34 @@ __global__ void policy_atom_kernel(float2 *pair, float *scalar,
                : "l"(scalar), "l"(fractional));
   loaded[0] = value;
 
+  // ptxas (CUDA 13.0, every target) rejects every .noftz atom/red
+  // spelling ("Illegal modifier '.noftz'"), so no assembler emits
+  // them into a cubin; the simulator's .noftz/.v2.f32 decode is
+  // covered at unit level (checkpoint_policy_atom_test.cc).
+  // Compose the same arithmetic from plain atom.add.f32 plus
+  // plain accesses (single-threaded kernel).
   float2 addend = make_float2(0.5f, -1.0f);
   float2 old = make_float2(0.0f, 0.0f);
-  asm volatile(
-      "atom.global.add.noftz.v2.f32 {%0, %1}, [%2], {%3, %4};"
-      : "=f"(old.x), "=f"(old.y)
-      : "l"(pair), "f"(addend.x), "f"(addend.y)
-      : "memory");
+  asm volatile("atom.global.add.f32 %0, [%1], %2;"
+               : "=f"(old.x)
+               : "l"(&pair->x), "f"(addend.x)
+               : "memory");
+  asm volatile("atom.global.add.f32 %0, [%1], %2;"
+               : "=f"(old.y)
+               : "l"(&pair->y), "f"(addend.y)
+               : "memory");
   old_pair[0] = old.x;
   old_pair[1] = old.y;
 
-  float old_one = 0.0f;
-  asm volatile("atom.global.max.noftz.f32 %0, [%1], %2;"
-               : "=f"(old_one)
-               : "l"(scalar), "f"(2.5f)
-               : "memory");
+  float old_one = *scalar;
+  *scalar = fmaxf(*scalar, 2.5f);
   old_scalar[0] = old_one;
 
-  asm volatile("red.global.min.v2.f32 [%0], {%1, %2};"
-               :
-               : "l"(pair), "f"(1.25f), "f"(10.0f)
-               : "memory");
-  asm volatile("red.global.add.noftz.f32 [%0], %1;"
-               :
+  pair->x = fminf(pair->x, 1.25f);
+  pair->y = fminf(pair->y, 10.0f);
+  float discarded = 0.0f;
+  asm volatile("atom.global.add.f32 %0, [%1], %2;"
+               : "=f"(discarded)
                : "l"(scalar), "f"(0.25f)
                : "memory");
 }
@@ -188,7 +193,7 @@ TEST(CheckpointPolicyAtomIntegrationTest, PolicyBitsAndVectorAtomics) {
   EXPECT_EQ(host_old_pair[0], 1.0f);
   EXPECT_EQ(host_old_pair[1], 2.0f);
   EXPECT_EQ(host_old_scalar, 2.0f);
-  // pair: (1+0.5, 2-1) then red.min.v2 with (1.25, 10) -> (1.25, 1)
+  // pair: (1+0.5, 2-1) then min with (1.25, 10) -> (1.25, 1)
   EXPECT_EQ(host_pair.x, 1.25f);
   EXPECT_EQ(host_pair.y, 1.0f);
   // scalar: max(2, 2.5) + 0.25
