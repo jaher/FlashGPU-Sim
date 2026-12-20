@@ -198,14 +198,14 @@ void validate_control(const instruction &inst, architecture arch) {
 }
 
 void validate_kernel(const kernel &result) {
-  if (result.arch != architecture::kSm90 && result.arch != architecture::kSm120)
+  if (!architecture_is_supported(result.arch))
     panic("unsupported SASS architecture '" +
           (result.arch_name.empty() ? std::string("unknown")
                                     : result.arch_name) +
           "' for kernel " + result.name +
-          ": only sm90 and sm120 SASS images are supported; other "
-          "architectures (sm75-sm89, sm100/sm103, ...) fail closed rather "
-          "than executing with sm90/sm120 semantics");
+          ": only 16-byte sm90/sm100/sm103/sm120 SASS images are "
+          "supported; other architectures fail closed rather than "
+          "executing with another part's semantics");
   if (result.instruction_bytes != kInstructionBytes)
     panic("SASS instruction size must be 16 bytes");
 
@@ -326,6 +326,8 @@ kernel sassir_decoder::decode_kernel(const std::string &sassir_path,
         result.decoder_schema = decoder_schema;
         result.arch_name = columns[2];
         result.arch = columns[2] == "sm90"    ? architecture::kSm90
+                      : columns[2] == "sm100" ? architecture::kSm100
+                      : columns[2] == "sm103" ? architecture::kSm103
                       : columns[2] == "sm120" ? architecture::kSm120
                                               : architecture::kUnknown;
         result.instruction_bytes = parse_u32(columns[3], "instruction size");

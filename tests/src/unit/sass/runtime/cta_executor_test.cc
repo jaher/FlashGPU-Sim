@@ -1121,4 +1121,109 @@ TEST(SassCtaExecutorTest, UnknownOpcodeAndWrongArchFamilyFailClosedPrecisely) {
   EXPECT_NE(missing.detail.find("0x1230"), std::string::npos) << missing.detail;
 }
 
+
+TEST(SassCtaExecutorTest, BarrierReductionPopcAndOrWithB2r) {
+  kernel image;
+  image.name = "bar_red";
+  image.arch = architecture::kSm90;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "BAR.RED.POPC.DEFER_BLOCKING",
+                           "0x0,0x40,!P0"),
+      official_instruction(0x10, "B2R.RESULT", "R5"),
+      official_instruction(0x20, "BAR.RED.AND.DEFER_BLOCKING",
+                           "0x1,0x40,P0"),
+      official_instruction(0x30, "B2R.RESULT", "RZ,P1"),
+      official_instruction(0x40, "BAR.RED.OR.DEFER_BLOCKING", "0x2,0x40,P0"),
+      official_instruction(0x50, "B2R.RESULT", "R6,P2"),
+      // Reuse slot 0 for a second generation.
+      official_instruction(0x60, "BAR.RED.POPC.DEFER_BLOCKING", "0x0,0x40,P0"),
+      official_instruction(0x70, "B2R.RESULT", "R7"),
+      official_instruction(0x80, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+  cta_executor cta(sass, "bar_red", 2);
+  // Warp 0: P0 true on lanes 0..15. Warp 1: P0 true on lanes 0..7.
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    cta.warp(0).write_predicate(lane, 0, lane < 16);
+    cta.warp(1).write_predicate(lane, 0, lane < 8);
+  }
+  step_result result;
+  unsigned steps = 0;
+  do {
+    result = cta.step();
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+    ASSERT_NE(result.status, step_status::kMissingPc) << result.detail;
+    ASSERT_LT(++steps, 64u);
+  } while (result.status != step_status::kExited);
+  for (unsigned warp_id = 0; warp_id < 2; ++warp_id) {
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      // !P0 popc: 16 + 24 = 40. AND P0: false. OR P0: true, popc 24.
+      EXPECT_EQ(cta.warp(warp_id).read_register(lane, 5), 40u);
+      EXPECT_FALSE(cta.warp(warp_id).read_predicate(lane, 1));
+      EXPECT_EQ(cta.warp(warp_id).read_register(lane, 6), 24u);
+      EXPECT_TRUE(cta.warp(warp_id).read_predicate(lane, 2));
+      EXPECT_EQ(cta.warp(warp_id).read_register(lane, 7), 24u);
+    }
+  }
+}
+
+TEST(SassCtaExecutorTest, B2rBlocksUntilPeerArrivesAndPackedRegisterForm) {
+  kernel image;
+  image.name = "bar_red_packed";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "BAR.RED.POPC.DEFER_BLOCKING", "R5,R5,P0"),
+      official_instruction(0x10, "B2R.RESULT", "R6"),
+      official_instruction(0x20, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  cta_executor cta(sass, "bar_red_packed", 2);
+  for (unsigned warp_id = 0; warp_id < 2; ++warp_id)
+    for (unsigned lane = 0; lane < 32; ++lane) {
+      cta.warp(warp_id).write_register(lane, 5, (0x40u << 16) | 3u);
+      cta.warp(warp_id).write_predicate(lane, 0, lane == 0);
+    }
+  // Warp 0 arrives, then blocks at B2R until warp 1 arrives.
+  ASSERT_EQ(cta.step().status, step_status::kAdvanced);
+  EXPECT_EQ(cta.warp(0).pc, 0x10u);
+  ASSERT_EQ(cta.step().status, step_status::kAdvanced);
+  EXPECT_EQ(cta.warp(0).pc, 0x10u);
+  step_result result;
+  unsigned steps = 0;
+  do {
+    result = cta.step();
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+    ASSERT_LT(++steps, 32u);
+  } while (result.status != step_status::kExited);
+  for (unsigned warp_id = 0; warp_id < 2; ++warp_id)
+    for (unsigned lane = 0; lane < 32; ++lane)
+      EXPECT_EQ(cta.warp(warp_id).read_register(lane, 6), 2u);
+}
+
+TEST(SassCtaExecutorTest, B2rWithoutBarRedFailsClosed) {
+  kernel image;
+  image.name = "b2r_alone";
+  image.arch = architecture::kSm90;
+  image.instruction_bytes = 16;
+  image.instructions = {official_instruction(0x00, "B2R.RESULT", "R5"),
+                        official_instruction(0x10, "EXIT")};
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+  warp_state state;
+  execution_context context;
+  cta_execution_state cta(1);
+  context.cta = &cta;
+  const step_result result = sass.step("b2r_alone", state, context);
+  EXPECT_EQ(result.status, step_status::kUnsupported);
+  EXPECT_NE(result.detail.find("without a preceding BAR.RED"),
+            std::string::npos);
+}
+
 }  // namespace

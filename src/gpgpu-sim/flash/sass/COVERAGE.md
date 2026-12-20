@@ -157,13 +157,16 @@ Timing work remains downstream of these correctness gates.
 
 ## Fail-closed corners (architecture and exact-form contract)
 
-The frontend executes only 16-byte **sm90** and **sm120** SASS images.
-Every other architecture spelling in a SASSIR `KERNEL` record — sm75,
-sm80, sm86, sm89, sm100, sm103, or a future part — is rejected by name at
-decode time, and the exporter CLIs (`nvdisasm_to_sassir.py`,
-`cubit_to_sassir.py`, `dump_kernel_sassir.py`) accept only `--arch sm90`
-or `--arch sm120`. No image is ever executed with another part's
-semantics, and there is no PTX fallback.
+The frontend executes 16-byte **sm90**, **sm100**, **sm103**, and
+**sm120** SASS images. The Blackwell images share the Blackwell
+control-word decode, 0x380 parameter base, and launch header; exact
+opcode forms still fail closed when unimplemented (tcgen05/TMEM in
+particular). Every other architecture spelling in a SASSIR `KERNEL`
+record — sm75, sm80, sm86, sm89, or a future part — is rejected by name
+at decode time, and the exporter CLIs (`nvdisasm_to_sassir.py`,
+`cubit_to_sassir.py`, `dump_kernel_sassir.py`) accept only
+`--arch sm90|sm100|sm103|sm120`. No image is ever executed with another
+part's semantics, and there is no PTX fallback.
 
 Within a supported image the contract is exact-form:
 
@@ -171,12 +174,17 @@ Within a supported image the contract is exact-form:
   operand form, an undecoded instruction, and a warp PC with no static
   instruction all fail closed with the architecture, opcode, PC and
   operand text in the diagnostic. Unknown forms never acquire guessed,
-  NOP, or generic-ALU semantics. Dormant instructions (for example the
-  `LEPC`/`CALL.ABS.NOINC` CUDA syscall branches) may remain statically
-  present; they fail closed only if a launch actually selects them.
+  NOP, or generic-ALU semantics. `LEPC` and in-image `CALL.ABS.NOINC`
+  helper calls execute live (returning through `RET.REL.NODEC`); an
+  external `CALL.ABS.NOINC` target (runtime syscall/function pointer)
+  fails closed naming the target.
 - Hopper warp-group families (`HGMMA`, `QGMMA`, `IGMMA`, `BGMMA`,
-  `WARPGROUP`) are sm90-only: an sm120 image containing one fails closed
-  even if sm90 semantics were registered on the frontend by mistake.
+  `WARPGROUP`) are sm90-only: a Blackwell (sm100/sm103/sm120) image
+  containing one fails closed even if sm90 semantics were registered on
+  the frontend by mistake. Divergent MMA/WGMMA predication is
+  guard-as-write-mask: the full fragment is read, only executing lanes
+  receive destination writes, and a warp with no executing lane is a
+  NOP.
 - Operand spellings outside the architectural register files (`R999`,
   `P99`, out-of-range address terms or descriptor registers) make the
   instruction unstructured, so functional execution and timing
@@ -193,11 +201,15 @@ Within a supported image the contract is exact-form:
   optional whole-warp participant count) blocks the arriving warp until
   its generation releases, distinct from `BAR.ARV` (arrive only) and
   `BAR.SYNC.DEFER_BLOCKING` (arrive, block at the next ordered
-  consumer). `BAR.RED.*` reductions remain unsupported and fail closed.
+  consumer). `BAR.RED.{POPC,AND,OR}[.DEFER_BLOCKING]` reductions with
+  `B2R.RESULT` are implemented: deferred arrival, B2R blocks until the
+  generation releases, results are retained per generation until every
+  participant consumes them, and mixing reduction kinds or plain sync
+  arrivals in one generation fails closed. Extended 64-bit
+  `ISETP`/`UISETP` (`.U64`/`.S64` with `.EX`) compares at full width.
 
 Remaining known SASS gaps, all fail-closed rather than approximated:
-`LEPC` and `CALL.ABS.NOINC` live helper/syscall calls, `BAR.RED.*`,
-cluster launch control and other cluster forms, tcgen05/TMEM (sm100),
+external `CALL.ABS.NOINC` syscall targets, tcgen05/TMEM (sm100/sm103),
 surface/texture (`SULD`/`SUST`/`TEX`) forms, and every exact opcode
 modifier/operand form not listed as implemented above.
 
