@@ -1100,6 +1100,8 @@ operand: IDENTIFIER  { recognizer->add_scalar_operand( $1 ); }
 	| IDENTIFIER VIDEO_SELECTOR { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector($2); }
 	| MINUS IDENTIFIER VIDEO_SELECTOR { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_video_selector($3); recognizer->change_operand_neg(); }
 	| IDENTIFIER B32_TYPE { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector(encode_video_selector(".b32")); }
+	| IDENTIFIER B1_TYPE { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector(encode_video_selector(".b1")); }
+	| MINUS IDENTIFIER B1_TYPE { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_video_selector(encode_video_selector(".b1")); recognizer->change_operand_neg(); }
 	| IDENTIFIER PIPE IDENTIFIER { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1);}
 	| IDENTIFIER PIPE IDENTIFIER LO_OPTION { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1); recognizer->change_operand_lohi(1);}
 	| IDENTIFIER PIPE IDENTIFIER HI_OPTION { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1); recognizer->change_operand_lohi(2);}

@@ -12,9 +12,13 @@
 //   e2m1: 1.0=0x2 6.0(MAX)=0x7 -6.0=0xf 0.25 ties-to-even -> 0.0
 //         0.75 ties-to-even -> 1.0 (0x2); NaN -> +MAX (0x7)
 //   relu: negative lane -> +0, NaN lane -> canonical NaN.
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000
+#define TEST_PACKED_CVT 1
+#endif
+
 namespace {
+#if defined(TEST_PACKED_CVT)
 __global__ void cvt_kernel(uint32_t *out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   uint32_t r; uint16_t h;
   float nan = __int_as_float(0x7fc00000);
   float inf = __int_as_float(0x7f800000);
@@ -53,14 +57,12 @@ __global__ void cvt_kernel(uint32_t *out) {
   asm volatile("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(h)
                : "r"(0x40003c00u));
   r = h; out[11] = r;  // 0x4038
-#endif
 }
+#endif  // TEST_PACKED_CVT
 }  // namespace
 
 TEST(PtxPackedCvtTest, NarrowPackedConversions) {
-  cudaDeviceProp prop{};
-  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
-  if (prop.major < 10) GTEST_SKIP() << "requires compute capability 10.0+";
+#if defined(TEST_PACKED_CVT)
   uint32_t *d = nullptr;
   ASSERT_EQ(cudaMalloc(&d, 12 * sizeof(uint32_t)), cudaSuccess);
   cvt_kernel<<<1, 1>>>(d);
@@ -72,4 +74,7 @@ TEST(PtxPackedCvtTest, NarrowPackedConversions) {
                                  0x3cc0u, 0x7b7fu, 0x27u,   0x77u,
                                  0x02u,   0x40003c00u, 0x3c004600u, 0x4038u};
   for (int i = 0; i < 12; ++i) EXPECT_EQ(h[i], expected[i]) << "case " << i;
+#else
+  GTEST_SKIP() << "Packed narrow-float cvt requires SM100+.";
+#endif
 }

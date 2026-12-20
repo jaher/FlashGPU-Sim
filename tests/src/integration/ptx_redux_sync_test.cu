@@ -8,9 +8,15 @@
 //   f32 min/max ignoring a NaN lane, .NaN propagation to canonical NaN,
 //   .abs reduction, all-NaN canonical NaN, and signed-zero ordering
 //   (+0 above -0) on a two-lane mask.
+// redux.sync f32 is SM100-class only; it is not supported on SM120.
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 1000 && \
+    __CUDA_ARCH_LIST__ < 1100
+#define TEST_REDUX_SYNC 1
+#endif
+
 namespace {
+#if defined(TEST_REDUX_SYNC)
 __global__ void redux_kernel(uint32_t *out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   const unsigned lane = threadIdx.x;
   uint32_t r;
   asm volatile("redux.sync.add.s32 %0, %1, %2;" : "=r"(r)
@@ -64,14 +70,12 @@ __global__ void redux_kernel(uint32_t *out) {
   asm volatile("redux.sync.min.f32 %0, %1, %2;" : "=f"(fr)
                : "f"(zero), "r"(0x3u));
   out[14] = __float_as_uint(fr);  // -0
-#endif
 }
+#endif  // TEST_REDUX_SYNC
 }  // namespace
 
 TEST(PtxReduxSyncTest, IntegerAndFloatReductions) {
-  cudaDeviceProp prop{};
-  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
-  if (prop.major < 10) GTEST_SKIP() << "requires compute capability 10.0+";
+#if defined(TEST_REDUX_SYNC)
   uint32_t *d = nullptr;
   ASSERT_EQ(cudaMalloc(&d, 15 * sizeof(uint32_t)), cudaSuccess);
   redux_kernel<<<1, 32>>>(d);
@@ -87,4 +91,7 @@ TEST(PtxReduxSyncTest, IntegerAndFloatReductions) {
       0u,           // +0
       0x7fc00000u, 0x7fc00000u, 0u, 0x80000000u};
   for (int i = 0; i < 15; ++i) EXPECT_EQ(h[i], expected[i]) << "case " << i;
+#else
+  GTEST_SKIP() << "redux.sync f32 requires SM100-class targets.";
+#endif
 }
