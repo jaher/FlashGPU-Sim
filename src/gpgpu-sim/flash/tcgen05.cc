@@ -1094,11 +1094,17 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   uint32_t scale_vec = 0;
   tcgen05_mma_descriptor_t desc;
   const bool narrow = tcgen05_is_narrow(kind);
+  const unsigned compute_capability =
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+          10 +
+      static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
+  // .kind::i8 is legal only on sm_100a/sm_110a; it was removed on
+  // sm_103a (Blackwell Ultra), where warp-level IMMA remains.
+  if (kind == TCGEN05_MMA_KIND_I8 && compute_capability == 103)
+    tcgen05_fail("tcgen05.mma .kind::i8 is not legal on sm_103a "
+                 "(Blackwell Ultra); use warp-level IMMA "
+                 "(fail-closed)");
   if (block_scaled) {
-    const unsigned compute_capability =
-        static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
-            10 +
-        static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
     desc = tcgen05_decode_block_scaled_mma_descriptor(
         idesc, cta_group, kind, tcgen05_scale_qualifier(pI),
         compute_capability, sparse);

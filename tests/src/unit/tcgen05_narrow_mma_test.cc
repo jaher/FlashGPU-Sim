@@ -399,12 +399,22 @@ TEST(Tcgen05Mxf4K96Test, ComputeChunkBoundaries) {
   run(TCGEN05_MMA_KIND_MXF4NVF4, TCGEN05_SCALE_QUALIFIER_BLOCK16,
       TCGEN05_SCALE_FORMAT_UE4M3, {0x38, 0x40, 0x48, 0x50, 0x58, 0x60},
       0x38, 504.0f);
-  // scale_vec::2X at K=96, 48 K/chunk, scales 1,2: 48*0.5*3 = 72.
-  run(TCGEN05_MMA_KIND_MXF4, TCGEN05_SCALE_QUALIFIER_VEC_2X,
-      TCGEN05_SCALE_FORMAT_UE8M0, {127, 128}, 127, 72.0f);
-  // scale_vec::4X at K=96, 24 K/chunk, scales 1,2,4,8: 24*0.5*15.
-  run(TCGEN05_MMA_KIND_MXF4NVF4, TCGEN05_SCALE_QUALIFIER_VEC_4X,
-      TCGEN05_SCALE_FORMAT_UE4M3, {0x38, 0x40, 0x48, 0x50}, 0x38, 180.0f);
+  // .scale_vec::NX requires sm_100a; on sm_103a it fails closed
+  // (block16/block32 are the Ultra spellings).
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(8, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE8M0, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_2X, 103),
+               "scale_vec");
+  EXPECT_DEATH(tcgen05_decode_block_scaled_mma_descriptor(
+                   block_idesc(8, TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_MXF4_FORMAT_E2M1,
+                               TCGEN05_SCALE_FORMAT_UE4M3, 0, 0, true),
+                   1, TCGEN05_MMA_KIND_MXF4NVF4,
+                   TCGEN05_SCALE_QUALIFIER_VEC_4X, 103),
+               "scale_vec");
 }
 
 TEST(Tcgen05ScaleTmemTest, K96SpillLayout) {
