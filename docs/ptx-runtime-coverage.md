@@ -129,6 +129,14 @@ Missing symbols at base (link fail-closed), implemented by #129:
 `cudaDeviceGet/SetSharedMemConfig`, `cudaMemcpy3D{,Async}`,
 `cudaMalloc3D`, `cudaMemset2DAsync`, `cudaMemset3D{,Async}`.
 
+## PTX modifier forms
+
+Implemented: `sin`/`cos.approx.2pi.ftz.f32` (input in cycles),
+`cvt.rna{.satfinite}.tf32.f32` (round to nearest, ties away from zero),
+`ld{.global}.type.proxy::readonly`, and
+`prefetch{.global}.L1::32B.valid_addr` (a hint; no architectural
+effect).  Misuses of these qualifiers fail closed at parse time.
+
 ## Honest remaining gaps
 
 PTX:
