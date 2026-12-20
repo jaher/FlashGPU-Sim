@@ -674,6 +674,7 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == CLC_QUERY_IS_CANCELED_OP) ||
             (g_opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
             (g_opcode == DP4A_OP) || (g_opcode == DP2A_OP) ||
+            (g_opcode == LDMATRIX_OP) ||
             (g_opcode == VABSDIFF_OP) || (g_opcode == VADD_OP) ||
             (g_opcode == VMAD_OP) || (g_opcode == VMAX_OP) ||
             (g_opcode == VMIN_OP) || (g_opcode == VSET_OP) ||

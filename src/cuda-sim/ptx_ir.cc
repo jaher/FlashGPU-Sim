@@ -1398,6 +1398,7 @@ static std::list<operand_info> check_operands(
       (opcode == CLC_QUERY_IS_CANCELED_OP) ||
       (opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
       (opcode == DP4A_OP) || (opcode == DP2A_OP) ||
+      (opcode == LDMATRIX_OP) ||
       (opcode == VABSDIFF_OP) || (opcode == VADD_OP) || (opcode == VMAD_OP) ||
       (opcode == VMAX_OP) || (opcode == VMIN_OP) || (opcode == VSET_OP) ||
       (opcode == VSHL_OP) || (opcode == VSHR_OP) || (opcode == VSUB_OP) ||
@@ -2007,6 +2008,8 @@ ptx_instruction::ptx_instruction(
       case CLC_DIM_Y_OPTION:
       case CLC_DIM_Z_OPTION:
       case M8N8_OPTION:
+      case M8N16_OPTION:
+      case M16N16_OPTION:
       case MBARRIER_INIT_OPTION:
       case TRANS_OPTION:
       case X1_OPTION:
@@ -2054,7 +2057,7 @@ ptx_instruction::ptx_instruction(
         // Decompression formats are tcgen05.cp qualifiers only; anywhere
         // else (e.g. a TMA sub-byte tensor type) they must fail closed
         // rather than parse and be silently ignored.
-        if (opcode != TCGEN05_CP_OP) {
+        if (opcode != TCGEN05_CP_OP && opcode != LDMATRIX_OP) {
           printf("Error: tcgen05.cp decompression format option on "
                  "non-tcgen05.cp opcode %s: %s\n",
                  g_opcode_string[opcode], source ? source : "");

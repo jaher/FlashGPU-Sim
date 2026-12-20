@@ -143,6 +143,11 @@ and `neg.s8x4`; `.s2f6x2` fixed-point `cvt` to/from `.f32` and
 `.bf16x2`, including `.relu` and `.scaled::n2::ue8m0`.  Other uses of
 these types fail closed at parse time.
 
+`ldmatrix` wide shapes: `.m8n16` with `.b8x16.b6x16_p32`,
+`.b8x16.b4x16_p64` and `.s8.s4` element expansion, and `.m16n16.trans`
+with `.b8` or the packed formats.  See
+`src/gpgpu-sim/flash/ld_st_matrix.md` for the fragment layout.
+
 ## Honest remaining gaps
 
 PTX:

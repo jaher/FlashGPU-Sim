@@ -392,6 +392,8 @@ class ptx_recognizer;
 %token	NOCOMPLETE_OPTION;
 %token	ARRIVE_DROP_OPTION;
 %token	M8N8_OPTION;
+%token	M8N16_OPTION;
+%token	M16N16_OPTION;
 %token	TRANS_OPTION;
 %token	X1_OPTION;
 %token	X2_OPTION;
@@ -1036,6 +1038,8 @@ option: type_spec
 	| INVAL_OPTION { recognizer->add_option(INVAL_OPTION); }
 	| MBARRIER_INIT_OPTION { recognizer->add_option(MBARRIER_INIT_OPTION); }
 	| M8N8_OPTION { recognizer->add_option(M8N8_OPTION); }
+	| M8N16_OPTION { recognizer->add_option(M8N16_OPTION); }
+	| M16N16_OPTION { recognizer->add_option(M16N16_OPTION); }
 	| TRANS_OPTION { recognizer->add_option(TRANS_OPTION); }
 	| X1_OPTION { recognizer->add_option(X1_OPTION); }
 	| X2_OPTION { recognizer->add_option(X2_OPTION); }
