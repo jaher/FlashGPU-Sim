@@ -4183,7 +4183,7 @@ bool narrow_fmt_for_lane(unsigned packed_type, narrow_fmt_t *fmt,
       *fmt = {4, 3, 7, false, 0x7f, false}; *lane_bits = 8;
       *lanes = packed_type == E4M3X2_TYPE ? 2 : 4; return true;
     case E5M2X2_TYPE: case E5M2X4_TYPE:
-      *fmt = {5, 2, 15, true, 0x7e, false}; *lane_bits = 8;
+      *fmt = {5, 2, 15, true, 0x7f, false}; *lane_bits = 8;
       *lanes = packed_type == E5M2X2_TYPE ? 2 : 4; return true;
     case E2M1X2_TYPE: case E2M1X4_TYPE:
       *fmt = {2, 1, 1, false, -1, false}; *lane_bits = 4;

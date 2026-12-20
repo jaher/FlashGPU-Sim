@@ -89,12 +89,14 @@ __global__ void scalar_catalog_kernel(const unsigned *input, unsigned *output) {
                : "=r"(d)
                : "r"((unsigned)-3), "r"(7u), "r"(100u));
   out[18] = d;  // 79
-  asm volatile("vset.u32.u32.eq %0,%1,%2;" : "=r"(d) : "r"(a), "r"(a));
+  asm volatile("vset.eq.u32.u32 %0,%1,%2;" : "=r"(d) : "r"(a), "r"(a));
   out[19] = d;  // 1
-  asm volatile("vset.s32.u32.lt %0,%1,%2;"
+  // vset.atype.btype.cmp: a is zero-extended (.u32) and b sign-extended
+  // (.s32), so 0xffffffff compares greater than 1.
+  asm volatile("vset.u32.s32.lt %0,%1,%2;"
                : "=r"(d)
                : "r"((unsigned)-1), "r"(1u));
-  out[20] = d;  // 1
+  out[20] = d;  // 0
   asm volatile("vshl.clamp.u32.u32.u32 %0,%1,%2;"
                : "=r"(d)
                : "r"(1u), "r"(40u));
@@ -170,7 +172,7 @@ TEST(PtxScalarCatalog, CarryVideoVoteSpecialRegs) {
       0u,          0u,          1u,          0u,          43u,
       1u,          0u,          0xffffffffu, 0x10u,       0x80000000u,
       12u,         10u,         2u,          79u,         1u,
-      1u,          0u,          (unsigned)-4, 0u,         1u,
+      0u,          0u,          (unsigned)-4, 0u,         1u,
       0u,
   };
   for (unsigned lane = 0; lane < 32; ++lane) {
