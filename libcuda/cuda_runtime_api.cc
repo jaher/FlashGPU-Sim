@@ -10265,6 +10265,13 @@ CUresult CUDAAPI cuIpcOpenMemHandle(CUdeviceptr *pdptr, CUipcMemHandle handle,
   return ipc_driver_error(status);
 }
 
+// CUDA 11.1+ headers rename cuIpcOpenMemHandle to the _v2 entry point.
+extern "C" CUresult CUDAAPI cuIpcOpenMemHandle_v2(CUdeviceptr *pdptr,
+                                       CUipcMemHandle handle,
+                                       unsigned int Flags) {
+  return cuIpcOpenMemHandle(pdptr, handle, Flags);
+}
+
 CUresult CUDAAPI cuIpcCloseMemHandle(CUdeviceptr dptr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
