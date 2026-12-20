@@ -537,6 +537,14 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
   if (((idesc >> 24) & 0x7) != 0)
     fail("tcgen05.mma block-scaled descriptor bits 24-26 (UE5M3 "
          "scale type / 128-lane scale layout) are not supported");
+  // .scale_vec::1X/2X/4X requires sm_100a; on sm_103a block-scaled
+  // forms must use .block16/.block32 (PTX 8.8 family split).
+  if (compute_capability == 103 &&
+      (scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_1X ||
+       scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_2X ||
+       scale_qualifier == TCGEN05_SCALE_QUALIFIER_VEC_4X))
+    fail("tcgen05.mma .scale_vec::NX requires sm_100a; on sm_103a "
+         "use .block16/.block32 (fail-closed)");
   const std::string shape_error =
       tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m,
                               decoded.n);
@@ -600,6 +608,11 @@ tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
         fail("tcgen05.mma kind::mxf4 K=128 form (sm_107f) is not "
              "supported");
       decoded.k = k_field == 1 ? 96 : 64;
+      // Dense K=96 with cta_group::2 is 256xNx96 only (PTX Table
+      // 48); 128xNx96 is not a form.
+      if (decoded.k == 96 && cta_group == 2 && decoded.m != 256)
+        fail("tcgen05.mma kind::mxf4 K=96 with cta_group::2 "
+             "requires M=256 (fail-closed)");
       if (decoded.k == 96 && compute_capability != 103 &&
           compute_capability != 107)
         fail("tcgen05.mma kind::mxf4 K=96 requires sm_103a/sm_107a; "
