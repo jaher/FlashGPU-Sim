@@ -51,6 +51,12 @@ int cuCheckpointOperationComplete(void *handle) {
 
 namespace {
 
+// atom/red .noftz.f32 and .v2.f32 forms require a CUDA 12.9+ assembler.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12090
+#define TEST_POLICY_ATOM 1
+#endif
+
+#if defined(TEST_POLICY_ATOM)
 __global__ void policy_atom_kernel(float2 *pair, float *scalar,
                                    uint64_t *policies, float *loaded,
                                    float *old_pair, float *old_scalar) {
@@ -102,6 +108,8 @@ __global__ void policy_atom_kernel(float2 *pair, float *scalar,
                : "memory");
 }
 
+#endif  // TEST_POLICY_ATOM
+
 __global__ void bump_kernel(float *value) { value[0] += 1.0f; }
 
 float bits_to_float(uint32_t bits) {
@@ -111,6 +119,7 @@ float bits_to_float(uint32_t bits) {
 }
 
 TEST(CheckpointPolicyAtomIntegrationTest, PolicyBitsAndVectorAtomics) {
+#if defined(TEST_POLICY_ATOM)
   float2 *pair = nullptr;
   float *scalar = nullptr;
   uint64_t *policies = nullptr;
@@ -191,9 +200,14 @@ TEST(CheckpointPolicyAtomIntegrationTest, PolicyBitsAndVectorAtomics) {
   EXPECT_EQ(cudaFree(loaded), cudaSuccess);
   EXPECT_EQ(cudaFree(old_pair), cudaSuccess);
   EXPECT_EQ(cudaFree(old_scalar), cudaSuccess);
+
+#else
+  GTEST_SKIP() << "atom/red .noftz.f32 requires CUDA 12.9+.";
+#endif
 }
 
 TEST(CheckpointPolicyAtomIntegrationTest, NoFtzPreservesSubnormal) {
+#if defined(TEST_POLICY_ATOM)
   float *scalar = nullptr;
   float *old_scalar = nullptr;
   float2 *pair = nullptr;
@@ -228,6 +242,10 @@ TEST(CheckpointPolicyAtomIntegrationTest, NoFtzPreservesSubnormal) {
   EXPECT_EQ(cudaFree(policies), cudaSuccess);
   EXPECT_EQ(cudaFree(loaded), cudaSuccess);
   EXPECT_EQ(cudaFree(old_pair), cudaSuccess);
+
+#else
+  GTEST_SKIP() << "atom/red .noftz.f32 requires CUDA 12.9+.";
+#endif
 }
 
 TEST(CheckpointPolicyAtomIntegrationTest, CheckpointCycleGatesLaunches) {
