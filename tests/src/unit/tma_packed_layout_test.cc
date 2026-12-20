@@ -254,6 +254,26 @@ TEST(TmaTilePlanTest, OobFillAndTraversalStrides) {
   EXPECT_EQ(valid_bytes, 32u);
 }
 
+TEST(TmaTilePlanTest, FullyOutOfBoundsTile) {
+  // Regression: a 1D tile lying fully beyond globalDim (or fully
+  // before 0) must emit exactly one invalid fill segment covering
+  // the tile; the plan previously emitted tile+overshoot bytes
+  // starting at the tensor edge, orphaning TMA responses.
+  auto tm = make_desc(1, TMA_DTYPE_F16);
+  tm.fields.globalDim[0] = 7680;
+  tm.fields.boxDim[0] = 256;
+  for (int32_t coord0 : {7936, -512, 7680}) {
+    const int32_t coords[5] = {coord0, 0, 0, 0, 0};
+    const tma_plan plan = make_tma_tile_plan(tm, coords);
+    EXPECT_EQ(plan.size_bytes, 512u) << coord0;
+    EXPECT_EQ(plan_smem_sum(plan), 512u) << coord0;
+    ASSERT_EQ(plan.segments.size(), 1u) << coord0;
+    EXPECT_FALSE(plan.segments[0].valid) << coord0;
+    EXPECT_EQ(plan.segments[0].smem_offset, 0u) << coord0;
+    EXPECT_EQ(plan.segments[0].global_size, 512u) << coord0;
+  }
+}
+
 TEST(TmaIm2colPlanTest, InterleavedIm2col) {
   auto tm = make_desc(4, TMA_DTYPE_F16);
   tm.fields.globalDim[0] = 64;  // C
