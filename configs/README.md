@@ -71,6 +71,22 @@ See the [B200 model notes](SM100_B200/README.md) for assumptions and limits.
 - **PTX transformation:** SASS-guided conservative instruction reordering
 - **Clock domains (MHz):** `1080:1080:1155:3996`
   (core:interconnect:L2:DRAM)
+### SM103_B300
+
+See the [B300 model notes](SM103_B300/README.md) for assumptions and
+limits.
+
+[`SM103_B300`](SM103_B300/gpgpusim.config) models a B300 GPU
+(Blackwell Ultra) with:
+
+- **Compute capability:** 10.3 (`sm_103a`)
+- **Resources:** 148 SMs, 288 GiB HBM3e, 126 MiB L2
+- **Timing models:** TMA, mbarrier, TCGen05 incl. FP4 K=96 and
+  `tcgen05.ld.red`, doubled EX2 throughput (accelerated softmax),
+  collapsed FP64 throughput (64:1 FP32:FP64)
+- **Clock domains (MHz):** `1080:1080:1155:3996`
+  (core:interconnect:L2:DRAM)
+
 ### SM90_H100_SASS_FRONTEND
 
 [`SM90_H100_SASS_FRONTEND`](SM90_H100_SASS_FRONTEND/gpgpusim.config) is the

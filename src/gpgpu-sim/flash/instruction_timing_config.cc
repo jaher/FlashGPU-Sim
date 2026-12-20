@@ -31,6 +31,13 @@ void instruction_timing_config::reg_options(option_parser_t opp) {
   option_parser_register(opp, "-ptx_opcode_latency_ex2", OPT_UINT32,
                          &opcode_latency_ex2,
                          "EX2 latency; 0 inherits SFU latency", "0");
+  option_parser_register(
+      opp, "-ptx_opcode_initiation_ex2", OPT_UINT32, &opcode_initiation_ex2,
+      "EX2 initiation interval; 0 inherits SFU initiation. Blackwell "
+      "Ultra (sm_103a) doubles EX2 throughput for accelerated softmax, "
+      "so its config halves this interval while other SFU ops keep the "
+      "generic SFU rate",
+      "0");
   option_parser_register(opp, "-ptx_opcode_latency_predicate", OPT_UINT32,
                          &opcode_latency_predicate,
                          "SETP/SELP latency; 0 preserves legacy one-cycle ALU",
