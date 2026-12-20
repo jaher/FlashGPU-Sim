@@ -49,7 +49,8 @@ GTEST_SRCS_ = $(wildcard $(GTEST_DIR)/src/*.cc) \
 # Track headers shared across test domains.
 TEST_HEADERS = $(shell find $(TEST_SRC_DIR) \
                  \( -name '*.h' -o -name '*.cuh' \) 2>/dev/null) \
-               $(shell find $(SRC_DIR) -name '*.cuh' 2>/dev/null)
+               $(shell find $(SRC_DIR) \
+                 \( -name '*.h' -o -name '*.cuh' \) 2>/dev/null)
 
 INCLUDES = -I$(GTEST_DIR)/include \
            -I. \
