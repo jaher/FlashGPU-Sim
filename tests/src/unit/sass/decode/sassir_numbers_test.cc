@@ -41,9 +41,9 @@ TEST_F(SassirNumbersTest, RejectsNegativeUnsignedBitPatterns) {
 }
 
 TEST_F(SassirNumbersTest, RejectsUnsupportedArchitecturesByExactSpelling) {
-  // sm75-sm89 and sm100/sm103 images must fail closed naming the part,
-  // never decode as if they were sm90/sm120.
-  for (const char *arch : {"sm75", "sm80", "sm86", "sm89", "sm100", "sm103"}) {
+  // sm75-sm89 images must fail closed naming the part, never decode
+  // as if they were a supported sm90/sm100/sm103/sm120 image.
+  for (const char *arch : {"sm75", "sm80", "sm86", "sm89"}) {
     {
       std::ofstream out(path);
       out << "SASSIR\t1\nKERNEL\tk\t" << arch
