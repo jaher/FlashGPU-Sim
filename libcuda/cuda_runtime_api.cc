@@ -14659,3 +14659,4 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 #include "cu_coredump.inc"
 #include "cuda_array_sparse.inc"
 #include "cuda_external.inc"
+#include "cuda_mempool_remainder.inc"
