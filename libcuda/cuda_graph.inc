@@ -1,4 +1,4 @@
-// CUDA Graphs for the FlashGPU-Sim runtime shim.
+// CUDA Graphs for the FlashGPU-Sim runtime and driver shims.
 //
 // Included once from cuda_runtime_api.cc (after the event tracker and the
 // GPGPU_Context()/GPGPUSim_Context() helpers are declared).  This is not a
@@ -1168,7 +1168,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamIsCapturing(
 
 static cudaError_t get_capture_info(
     cudaStream_t stream, enum cudaStreamCaptureStatus *status_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
+    cuuint64_t *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out, size_t *num_dependencies_out) {
   if (!status_out) return g_last_cudaError = cudaErrorInvalidValue;
   std::lock_guard<std::mutex> guard(registry().lock);
@@ -1208,7 +1208,7 @@ static cudaError_t get_capture_info(
 
 __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
     cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
+    cuuint64_t *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out,
     size_t *numDependencies_out) {
   return get_capture_info(stream, captureStatus_out, id_out, graph_out,
@@ -1217,7 +1217,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(
 
 __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(
     cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
+    cuuint64_t *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out,
     const cudaGraphEdgeData **edgeData_out, size_t *numDependencies_out) {
   if (edgeData_out) *edgeData_out = nullptr;
@@ -2741,6 +2741,70 @@ __host__ cudaError_t CUDARTAPI cudaGraphConditionalHandleCreate(
   return g_last_cudaError = cudaSuccess;
 }
 
+
+// Event-record / event-wait node event accessors.
+static cudaError_t event_node_get_event(cudaGraphNode_t node,
+                                        enum cudaGraphNodeType type,
+                                        cudaEvent_t *event_out) {
+  std::lock_guard<std::mutex> guard(registry().lock);
+  Node *n = as_node(node);
+  if (!valid_node(n) || !event_out || n->type != type)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  *event_out = n->event;
+  return g_last_cudaError = cudaSuccess;
+}
+static cudaError_t event_node_set_event(cudaGraphNode_t node,
+                                        enum cudaGraphNodeType type,
+                                        cudaEvent_t event) {
+  std::lock_guard<std::mutex> guard(registry().lock);
+  Node *n = as_node(node);
+  if (!valid_node(n) || n->type != type || !event || !get_event(event))
+    return g_last_cudaError = cudaErrorInvalidValue;
+  n->event = event;
+  return g_last_cudaError = cudaSuccess;
+}
+__host__ cudaError_t CUDARTAPI cudaGraphEventRecordNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event_out) {
+  return event_node_get_event(node, cudaGraphNodeTypeEventRecord, event_out);
+}
+__host__ cudaError_t CUDARTAPI cudaGraphEventRecordNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event) {
+  return event_node_set_event(node, cudaGraphNodeTypeEventRecord, event);
+}
+__host__ cudaError_t CUDARTAPI cudaGraphEventWaitNodeGetEvent(
+    cudaGraphNode_t node, cudaEvent_t *event_out) {
+  return event_node_get_event(node, cudaGraphNodeTypeWaitEvent, event_out);
+}
+__host__ cudaError_t CUDARTAPI cudaGraphEventWaitNodeSetEvent(
+    cudaGraphNode_t node, cudaEvent_t event) {
+  return event_node_set_event(node, cudaGraphNodeTypeWaitEvent, event);
+}
+__host__ cudaError_t CUDARTAPI cudaGraphExecEventRecordNodeSetEvent(
+    cudaGraphExec_t hGraphExec, cudaGraphNode_t node, cudaEvent_t event) {
+  return exec_set_params(hGraphExec, node, cudaGraphNodeTypeEventRecord,
+                         [&](Node *n) {
+                           if (!event || !get_event(event))
+                             return cudaErrorInvalidValue;
+                           n->event = event;
+                           return cudaSuccess;
+                         });
+}
+__host__ cudaError_t CUDARTAPI cudaGraphExecEventWaitNodeSetEvent(
+    cudaGraphExec_t hGraphExec, cudaGraphNode_t node, cudaEvent_t event) {
+  return exec_set_params(hGraphExec, node, cudaGraphNodeTypeWaitEvent,
+                         [&](Node *n) {
+                           if (!event || !get_event(event))
+                             return cudaErrorInvalidValue;
+                           n->event = event;
+                           return cudaSuccess;
+                         });
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceGraphMemTrim(int device) {
+  (void)device;  // no separately reserved graph memory to trim
+  return g_last_cudaError = cudaSuccess;
+}
+
 // ---------------------------------------------------------------------------
 // Unsupported node kinds: fail closed with a clear error, never abort.
 // ---------------------------------------------------------------------------
@@ -2911,6 +2975,1575 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyPeer(void *dst, int dstDevice,
                                  nullptr, nullptr);
 }
 
+// ---------------------------------------------------------------------------
+// Driver-API CUDA Graphs (cuGraph*, cuStream*Capture, cuUserObject*).
+//
+// The driver and runtime graph APIs describe the same objects, so this
+// layer is a translation shim over the runtime graph machinery above:
+// CUgraph/CUgraphNode/CUgraphExec/CUstream/CUevent handles are the very
+// same pointers the runtime layer mints (a graph captured through
+// cuStreamBeginCapture can be instantiated through cudaGraphInstantiate
+// and vice versa), kernel-node CUfunction values are the kernel-name
+// pointers the rest of the driver shim already uses, and node parameters
+// are converted field by field (CUDA_KERNEL_NODE_PARAMS,
+// CUDA_MEMCPY3D, CUDA_MEMSET_NODE_PARAMS, CUDA_HOST_NODE_PARAMS, the
+// unified CUgraphNodeParams union).  cudaError_t and CUresult share
+// numeric values for every code this layer can produce (including the
+// 801/900-series graph and capture codes), so errors pass through
+// unchanged.
+//
+// Node kinds the runtime layer does not model -- external-semaphore,
+// graph memory alloc/free, and batch memory-op nodes -- fail closed
+// with CUDA_ERROR_NOT_SUPPORTED naming the entry point, exactly like
+// their runtime counterparts, instead of aborting or silently
+// succeeding.  Non-zero CUgraphEdgeData ports (programmatic /
+// launch-order dependencies) likewise fail closed: replay is
+// stream-ordered, so honouring a partial-completion port is not
+// possible and ignoring it would mis-order work.
+//
+// Types newer than the vendored driver header are spelled with
+// ABI-compatible local definitions (layouts match the public CUDA
+// driver header); only the exported symbol names and the bytes the
+// caller passes/reads are part of the ABI.
+// ---------------------------------------------------------------------------
+
+}  // extern "C"
+
+namespace flash_driver_graph {
+
+// ABI layouts (public CUDA driver header).
+struct EdgeData {
+  unsigned char from_port;
+  unsigned char to_port;
+  unsigned char reserved[6];
+};
+struct KernelNodeParamsV2 {
+  CUfunction func;
+  unsigned int gridDimX, gridDimY, gridDimZ;
+  unsigned int blockDimX, blockDimY, blockDimZ;
+  unsigned int sharedMemBytes;
+  void **kernelParams;
+  void **extra;
+  void *kern;  // CUkernel
+  CUcontext ctx;
+};
+struct MemcpyNodeParams {
+  int flags;
+  int reserved;
+  CUcontext copyCtx;
+  CUDA_MEMCPY3D copyParams;
+};
+struct MemsetNodeParamsV2 {
+  CUdeviceptr dst;
+  size_t pitch;
+  unsigned int value;
+  unsigned int elementSize;
+  size_t width;
+  size_t height;
+  CUcontext ctx;
+};
+struct ChildGraphNodeParams {
+  CUgraph graph;
+  int ownership;  // 0 = clone, 1 = move
+};
+struct EventNodeParams {
+  CUevent event;
+};
+struct ConditionalNodeParams {
+  unsigned long long handle;
+  int type;  // CUgraphConditionalNodeType: if=0, while=1, switch=2
+  unsigned int size;
+  CUgraph *phGraph_out;
+  CUcontext ctx;
+};
+// Parameter blocks for node kinds that fail closed; never read beyond
+// a null check, so an opaque block of the right order of size suffices.
+struct OpaqueNodeParams {
+  unsigned long long words[32];
+};
+struct GraphNodeParams {
+  int type;  // CUgraphNodeType
+  int reserved0[3];
+  union {
+    long long reserved1[29];
+    KernelNodeParamsV2 kernel;
+    MemcpyNodeParams memcpy;
+    MemsetNodeParamsV2 memset;
+    CUDA_HOST_NODE_PARAMS host;
+    ChildGraphNodeParams graph;
+    EventNodeParams eventWait;
+    EventNodeParams eventRecord;
+    OpaqueNodeParams extSemSignal;
+    OpaqueNodeParams extSemWait;
+    OpaqueNodeParams alloc;
+    CUdeviceptr free_dptr;
+    OpaqueNodeParams memOp;
+    ConditionalNodeParams conditional;
+  };
+  long long reserved2;
+};
+struct InstantiateParams {
+  unsigned long long flags;
+  CUstream hUploadStream;
+  CUgraphNode hErrNode_out;
+  int result_out;  // CUgraphInstantiateResult
+};
+struct ExecUpdateResultInfo {
+  int result;  // CUgraphExecUpdateResult
+  CUgraphNode errorNode;
+  CUgraphNode errorFromNode;
+};
+
+inline CUresult map_error(cudaError_t error) {
+  return static_cast<CUresult>(static_cast<int>(error));
+}
+inline cudaGraph_t rt_graph(CUgraph graph) {
+  return reinterpret_cast<cudaGraph_t>(graph);
+}
+inline CUgraph drv_graph(cudaGraph_t graph) {
+  return reinterpret_cast<CUgraph>(graph);
+}
+inline cudaGraphNode_t rt_node(CUgraphNode node) {
+  return reinterpret_cast<cudaGraphNode_t>(node);
+}
+inline CUgraphNode drv_node(cudaGraphNode_t node) {
+  return reinterpret_cast<CUgraphNode>(node);
+}
+inline cudaGraphExec_t rt_exec(CUgraphExec exec) {
+  return reinterpret_cast<cudaGraphExec_t>(exec);
+}
+inline cudaStream_t rt_stream(CUstream stream) {
+  return reinterpret_cast<cudaStream_t>(stream);
+}
+inline cudaEvent_t rt_event(CUevent event) {
+  return reinterpret_cast<cudaEvent_t>(event);
+}
+
+// Dependency lists are pointer-identical; only the element type differs.
+inline const cudaGraphNode_t *rt_deps(const CUgraphNode *deps) {
+  return reinterpret_cast<const cudaGraphNode_t *>(deps);
+}
+
+// Reject non-default edge ports (see header note).  A null edgeData
+// means default ports throughout.
+inline CUresult check_edge_data(const EdgeData *edge_data, size_t count,
+                                const char *what) {
+  if (!edge_data) return CUDA_SUCCESS;
+  for (size_t i = 0; i < count; i++)
+    if (edge_data[i].from_port != 0 || edge_data[i].to_port != 0)
+      return map_error(fail(kNotSupported, what));
+  return CUDA_SUCCESS;
+}
+
+inline CUresult not_supported(const char *what) {
+  return map_error(fail(kNotSupported, what));
+}
+
+// Context arguments: the simulator has one context; accept null (the
+// common spelling in node params) or that context, reject others.
+inline CUresult check_ctx(CUcontext ctx, const char *what) {
+  if (!ctx) return CUDA_SUCCESS;
+  if (ctx == GPGPUSim_Context(GPGPU_Context())) return CUDA_SUCCESS;
+  return map_error(fail(cudaErrorInvalidValue, what));
+}
+
+inline cudaKernelNodeParams to_rt_kernel(const CUDA_KERNEL_NODE_PARAMS *p) {
+  cudaKernelNodeParams out{};
+  out.func = reinterpret_cast<void *>(p->func);
+  out.gridDim = dim3(p->gridDimX, p->gridDimY, p->gridDimZ);
+  out.blockDim = dim3(p->blockDimX, p->blockDimY, p->blockDimZ);
+  out.sharedMemBytes = p->sharedMemBytes;
+  out.kernelParams = p->kernelParams;
+  out.extra = p->extra;
+  return out;
+}
+inline cudaKernelNodeParams to_rt_kernel_v2(const KernelNodeParamsV2 *p) {
+  cudaKernelNodeParams out{};
+  // CUkernel values carry the same kernel-name pointer as CUfunction
+  // in this shim; prefer func, fall back to kern.
+  out.func = p->func ? reinterpret_cast<void *>(p->func) : p->kern;
+  out.gridDim = dim3(p->gridDimX, p->gridDimY, p->gridDimZ);
+  out.blockDim = dim3(p->blockDimX, p->blockDimY, p->blockDimZ);
+  out.sharedMemBytes = p->sharedMemBytes;
+  out.kernelParams = p->kernelParams;
+  out.extra = p->extra;
+  return out;
+}
+inline void from_rt_kernel(const cudaKernelNodeParams &in,
+                           CUDA_KERNEL_NODE_PARAMS *out) {
+  out->func = reinterpret_cast<CUfunction>(in.func);
+  out->gridDimX = in.gridDim.x;
+  out->gridDimY = in.gridDim.y;
+  out->gridDimZ = in.gridDim.z;
+  out->blockDimX = in.blockDim.x;
+  out->blockDimY = in.blockDim.y;
+  out->blockDimZ = in.blockDim.z;
+  out->sharedMemBytes = in.sharedMemBytes;
+  out->kernelParams = in.kernelParams;
+  out->extra = in.extra;
+}
+inline void from_rt_kernel_v2(const cudaKernelNodeParams &in,
+                              KernelNodeParamsV2 *out) {
+  CUDA_KERNEL_NODE_PARAMS base{};
+  from_rt_kernel(in, &base);
+  out->func = base.func;
+  out->gridDimX = base.gridDimX;
+  out->gridDimY = base.gridDimY;
+  out->gridDimZ = base.gridDimZ;
+  out->blockDimX = base.blockDimX;
+  out->blockDimY = base.blockDimY;
+  out->blockDimZ = base.blockDimZ;
+  out->sharedMemBytes = base.sharedMemBytes;
+  out->kernelParams = base.kernelParams;
+  out->extra = base.extra;
+  out->kern = in.func;
+  out->ctx = GPGPUSim_Context(GPGPU_Context());
+}
+
+// CUDA_MEMCPY3D -> cudaMemcpy3DParms.  Array operands are carried
+// through so the runtime layer rejects them by name; unified memory
+// resolves by pointer range in the runtime layer (cudaMemcpyDefault).
+inline CUresult to_rt_memcpy(const CUDA_MEMCPY3D *in,
+                             cudaMemcpy3DParms *out) {
+  if (!in || !out) return CUDA_ERROR_INVALID_VALUE;
+  if (in->reserved0 || in->reserved1) return CUDA_ERROR_INVALID_VALUE;
+  *out = {};
+  auto side = [](CUmemorytype type, const void *host, CUdeviceptr device,
+                 CUarray array, size_t pitch, size_t height, size_t x,
+                 size_t y, size_t z, cudaArray_t *array_out, cudaPos *pos,
+                 cudaPitchedPtr *ptr) -> bool {
+    pos->x = x;
+    pos->y = y;
+    pos->z = z;
+    ptr->pitch = pitch;
+    ptr->xsize = 0;
+    ptr->ysize = height;
+    switch (type) {
+      case CU_MEMORYTYPE_HOST:
+        ptr->ptr = const_cast<void *>(host);
+        return true;
+      case CU_MEMORYTYPE_DEVICE:
+      case CU_MEMORYTYPE_UNIFIED:
+        ptr->ptr = reinterpret_cast<void *>(static_cast<size_t>(device));
+        return true;
+      case CU_MEMORYTYPE_ARRAY:
+        *array_out = reinterpret_cast<cudaArray_t>(array);
+        ptr->ptr = nullptr;
+        return true;
+      default:
+        return false;
+    }
+  };
+  if (!side(in->srcMemoryType, in->srcHost, in->srcDevice, in->srcArray,
+            in->srcPitch, in->srcHeight, in->srcXInBytes, in->srcY,
+            in->srcZ, &out->srcArray, &out->srcPos, &out->srcPtr) ||
+      !side(in->dstMemoryType, in->dstHost, in->dstDevice, in->dstArray,
+            in->dstPitch, in->dstHeight, in->dstXInBytes, in->dstY,
+            in->dstZ, &out->dstArray, &out->dstPos, &out->dstPtr))
+    return CUDA_ERROR_INVALID_VALUE;
+  out->srcPtr.xsize = in->WidthInBytes;
+  out->dstPtr.xsize = in->WidthInBytes;
+  out->extent.width = in->WidthInBytes;
+  out->extent.height = in->Height;
+  out->extent.depth = in->Depth;
+  const bool src_host = in->srcMemoryType == CU_MEMORYTYPE_HOST;
+  const bool dst_host = in->dstMemoryType == CU_MEMORYTYPE_HOST;
+  const bool unified = in->srcMemoryType == CU_MEMORYTYPE_UNIFIED ||
+                       in->dstMemoryType == CU_MEMORYTYPE_UNIFIED;
+  out->kind = unified ? cudaMemcpyDefault
+              : src_host && !dst_host ? cudaMemcpyHostToDevice
+              : dst_host && !src_host ? cudaMemcpyDeviceToHost
+                                      : cudaMemcpyDeviceToDevice;
+  return CUDA_SUCCESS;
+}
+
+// cudaMemcpy3DParms -> CUDA_MEMCPY3D (for node GetParams).  Memory
+// types are recovered from the copy kind; a Default-kind node (from
+// unified operands) reports device operands, matching where replay
+// resolved them.
+inline void from_rt_memcpy(const cudaMemcpy3DParms &in, CUDA_MEMCPY3D *out) {
+  *out = {};
+  const bool src_host = in.kind == cudaMemcpyHostToDevice ||
+                        in.kind == cudaMemcpyHostToHost;
+  const bool dst_host = in.kind == cudaMemcpyDeviceToHost ||
+                        in.kind == cudaMemcpyHostToHost;
+  out->srcXInBytes = in.srcPos.x;
+  out->srcY = in.srcPos.y;
+  out->srcZ = in.srcPos.z;
+  out->srcMemoryType = in.srcArray ? CU_MEMORYTYPE_ARRAY
+                       : src_host  ? CU_MEMORYTYPE_HOST
+                                   : CU_MEMORYTYPE_DEVICE;
+  out->srcHost = src_host ? in.srcPtr.ptr : nullptr;
+  out->srcDevice = src_host
+                       ? 0
+                       : static_cast<CUdeviceptr>(
+                             reinterpret_cast<size_t>(in.srcPtr.ptr));
+  out->srcArray = reinterpret_cast<CUarray>(in.srcArray);
+  out->srcPitch = in.srcPtr.pitch;
+  out->srcHeight = in.srcPtr.ysize;
+  out->dstXInBytes = in.dstPos.x;
+  out->dstY = in.dstPos.y;
+  out->dstZ = in.dstPos.z;
+  out->dstMemoryType = in.dstArray ? CU_MEMORYTYPE_ARRAY
+                       : dst_host  ? CU_MEMORYTYPE_HOST
+                                   : CU_MEMORYTYPE_DEVICE;
+  out->dstHost = dst_host ? in.dstPtr.ptr : nullptr;
+  out->dstDevice = dst_host
+                       ? 0
+                       : static_cast<CUdeviceptr>(
+                             reinterpret_cast<size_t>(in.dstPtr.ptr));
+  out->dstArray = reinterpret_cast<CUarray>(in.dstArray);
+  out->dstPitch = in.dstPtr.pitch;
+  out->dstHeight = in.dstPtr.ysize;
+  out->WidthInBytes = in.extent.width;
+  out->Height = in.extent.height;
+  out->Depth = in.extent.depth;
+}
+
+inline cudaMemsetParams to_rt_memset(const CUDA_MEMSET_NODE_PARAMS *p) {
+  cudaMemsetParams out{};
+  out.dst = reinterpret_cast<void *>(static_cast<size_t>(p->dst));
+  out.pitch = p->pitch;
+  out.value = p->value;
+  out.elementSize = p->elementSize;
+  out.width = p->width;
+  out.height = p->height;
+  return out;
+}
+inline void from_rt_memset(const cudaMemsetParams &in,
+                           CUDA_MEMSET_NODE_PARAMS *out) {
+  out->dst = static_cast<CUdeviceptr>(reinterpret_cast<size_t>(in.dst));
+  out->pitch = in.pitch;
+  out->value = in.value;
+  out->elementSize = in.elementSize;
+  out->width = in.width;
+  out->height = in.height;
+}
+
+// Runtime node type -> CUgraphNodeType value (explicit: the runtime
+// enum's conditional value postdates the driver numbering).
+inline int drv_node_type(enum cudaGraphNodeType type) {
+  switch (type) {
+    case cudaGraphNodeTypeKernel: return 0;
+    case cudaGraphNodeTypeMemcpy: return 1;
+    case cudaGraphNodeTypeMemset: return 2;
+    case cudaGraphNodeTypeHost: return 3;
+    case cudaGraphNodeTypeGraph: return 4;
+    case cudaGraphNodeTypeEmpty: return 5;
+    case cudaGraphNodeTypeWaitEvent: return 6;
+    case cudaGraphNodeTypeEventRecord: return 7;
+    case cudaGraphNodeTypeExtSemaphoreSignal: return 8;
+    case cudaGraphNodeTypeExtSemaphoreWait: return 9;
+    case cudaGraphNodeTypeMemAlloc: return 10;
+    case cudaGraphNodeTypeMemFree: return 11;
+    case cudaGraphNodeTypeConditional: return 13;
+    default: return -1;
+  }
+}
+
+}  // namespace flash_driver_graph
+
+using namespace flash_driver_graph;
+
+// The vendored header macro-renames cuStreamBeginCapture to its _v2
+// spelling; both symbols are exported below, so drop the rename.
+#undef cuStreamBeginCapture
+
+extern "C" {
+
+CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode hNode,
+                                    CUgraphNodeType *type);
+
+// -- Graph construction / destruction ---------------------------------------
+
+CUresult CUDAAPI cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
+  cudaGraph_t graph = nullptr;
+  CUresult result = map_error(cudaGraphCreate(&graph, flags));
+  if (phGraph) *phGraph = drv_graph(graph);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphDestroy(CUgraph hGraph) {
+  return map_error(cudaGraphDestroy(rt_graph(hGraph)));
+}
+
+CUresult CUDAAPI cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph) {
+  if (!phGraphClone) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraph_t clone = nullptr;
+  CUresult result =
+      map_error(cudaGraphClone(&clone, rt_graph(originalGraph)));
+  *phGraphClone = drv_graph(clone);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphNodeFindInClone(CUgraphNode *phNode,
+                                        CUgraphNode hOriginalNode,
+                                        CUgraph hClonedGraph) {
+  if (!phNode) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphNodeFindInClone(
+      &node, rt_node(hOriginalNode), rt_graph(hClonedGraph)));
+  *phNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphDestroyNode(CUgraphNode hNode) {
+  return map_error(cudaGraphDestroyNode(rt_node(hNode)));
+}
+
+CUresult CUDAAPI cuGraphDebugDotPrint(CUgraph hGraph, const char *path,
+                                      unsigned int flags) {
+  return map_error(cudaGraphDebugDotPrint(rt_graph(hGraph), path, flags));
+}
+
+// -- Node addition ----------------------------------------------------------
+
+CUresult CUDAAPI cuGraphAddKernelNode(CUgraphNode *phGraphNode,
+                                      CUgraph hGraph,
+                                      const CUgraphNode *dependencies,
+                                      size_t numDependencies,
+                                      const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaKernelNodeParams params = to_rt_kernel(nodeParams);
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddKernelNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      &params));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+// v2/v3 parameter form (adds CUkernel + context); the unversioned
+// symbol above is the v1 form applications linked against older
+// headers call, and cuGraphAddKernelNode_v2 is what current headers
+// resolve cuGraphAddKernelNode to.
+CUresult CUDAAPI cuGraphAddKernelNode_v2(
+    CUgraphNode *phGraphNode, CUgraph hGraph,
+    const CUgraphNode *dependencies, size_t numDependencies,
+    const KernelNodeParamsV2 *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ctx = check_ctx(nodeParams->ctx,
+                           "cuGraphAddKernelNode: foreign context");
+  if (ctx != CUDA_SUCCESS) return ctx;
+  cudaKernelNodeParams params = to_rt_kernel_v2(nodeParams);
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddKernelNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      &params));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddMemcpyNode(CUgraphNode *phGraphNode,
+                                      CUgraph hGraph,
+                                      const CUgraphNode *dependencies,
+                                      size_t numDependencies,
+                                      const CUDA_MEMCPY3D *copyParams,
+                                      CUcontext ctx) {
+  CUresult checked = check_ctx(ctx, "cuGraphAddMemcpyNode: foreign context");
+  if (checked != CUDA_SUCCESS) return checked;
+  cudaMemcpy3DParms params{};
+  CUresult converted = to_rt_memcpy(copyParams, &params);
+  if (converted != CUDA_SUCCESS) return converted;
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddMemcpyNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      &params));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddMemsetNode(
+    CUgraphNode *phGraphNode, CUgraph hGraph,
+    const CUgraphNode *dependencies, size_t numDependencies,
+    const CUDA_MEMSET_NODE_PARAMS *memsetParams, CUcontext ctx) {
+  if (!memsetParams) return CUDA_ERROR_INVALID_VALUE;
+  CUresult checked = check_ctx(ctx, "cuGraphAddMemsetNode: foreign context");
+  if (checked != CUDA_SUCCESS) return checked;
+  cudaMemsetParams params = to_rt_memset(memsetParams);
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddMemsetNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      &params));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                    const CUgraphNode *dependencies,
+                                    size_t numDependencies,
+                                    const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaHostNodeParams params{};
+  params.fn = reinterpret_cast<cudaHostFn_t>(nodeParams->fn);
+  params.userData = nodeParams->userData;
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddHostNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      &params));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddChildGraphNode(CUgraphNode *phGraphNode,
+                                          CUgraph hGraph,
+                                          const CUgraphNode *dependencies,
+                                          size_t numDependencies,
+                                          CUgraph childGraph) {
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddChildGraphNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      rt_graph(childGraph)));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddEmptyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                     const CUgraphNode *dependencies,
+                                     size_t numDependencies) {
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddEmptyNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddEventRecordNode(CUgraphNode *phGraphNode,
+                                           CUgraph hGraph,
+                                           const CUgraphNode *dependencies,
+                                           size_t numDependencies,
+                                           CUevent event) {
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddEventRecordNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      rt_event(event)));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphAddEventWaitNode(CUgraphNode *phGraphNode,
+                                         CUgraph hGraph,
+                                         const CUgraphNode *dependencies,
+                                         size_t numDependencies,
+                                         CUevent event) {
+  cudaGraphNode_t node = nullptr;
+  CUresult result = map_error(cudaGraphAddEventWaitNode(
+      &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+      rt_event(event)));
+  if (phGraphNode) *phGraphNode = drv_node(node);
+  return result;
+}
+
+// Fail-closed node kinds (see header note).
+#define DRV_GRAPH_UNSUPPORTED_ADD(Name)                                     \
+  CUresult CUDAAPI Name(CUgraphNode *, CUgraph, const CUgraphNode *,        \
+                        size_t, const OpaqueNodeParams *) {                 \
+    return not_supported(#Name " is not supported by FlashGPU-Sim");        \
+  }
+DRV_GRAPH_UNSUPPORTED_ADD(cuGraphAddExternalSemaphoresSignalNode)
+DRV_GRAPH_UNSUPPORTED_ADD(cuGraphAddExternalSemaphoresWaitNode)
+DRV_GRAPH_UNSUPPORTED_ADD(cuGraphAddBatchMemOpNode)
+#undef DRV_GRAPH_UNSUPPORTED_ADD
+CUresult CUDAAPI cuGraphAddMemAllocNode(CUgraphNode *, CUgraph,
+                                        const CUgraphNode *, size_t,
+                                        OpaqueNodeParams *) {
+  return not_supported(
+      "cuGraphAddMemAllocNode is not supported by FlashGPU-Sim");
+}
+CUresult CUDAAPI cuGraphAddMemFreeNode(CUgraphNode *, CUgraph,
+                                       const CUgraphNode *, size_t,
+                                       CUdeviceptr) {
+  return not_supported(
+      "cuGraphAddMemFreeNode is not supported by FlashGPU-Sim");
+}
+
+// Unified node creation (CUgraphNodeParams).  Conditional bodies are
+// returned through phGraph_out exactly as the runtime layer hands
+// them out; child-graph move ownership destroys the source template
+// after cloning, as CUDA specifies.
+static CUresult drv_add_node_params(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                const CUgraphNode *dependencies,
+                                size_t numDependencies,
+                                GraphNodeParams *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  switch (nodeParams->type) {
+    case 0: {  // kernel
+      CUresult ctx = check_ctx(nodeParams->kernel.ctx,
+                               "cuGraphAddNode: foreign context");
+      if (ctx != CUDA_SUCCESS) return ctx;
+      cudaKernelNodeParams params = to_rt_kernel_v2(&nodeParams->kernel);
+      cudaGraphNode_t node = nullptr;
+      CUresult result = map_error(cudaGraphAddKernelNode(
+          &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+          &params));
+      if (phGraphNode) *phGraphNode = drv_node(node);
+      return result;
+    }
+    case 1: {  // memcpy
+      if (nodeParams->memcpy.flags != 0)
+        return CUDA_ERROR_INVALID_VALUE;
+      CUresult ctx = check_ctx(nodeParams->memcpy.copyCtx,
+                               "cuGraphAddNode: foreign context");
+      if (ctx != CUDA_SUCCESS) return ctx;
+      return cuGraphAddMemcpyNode(phGraphNode, hGraph, dependencies,
+                                  numDependencies,
+                                  &nodeParams->memcpy.copyParams, nullptr);
+    }
+    case 2: {  // memset
+      CUresult ctx = check_ctx(nodeParams->memset.ctx,
+                               "cuGraphAddNode: foreign context");
+      if (ctx != CUDA_SUCCESS) return ctx;
+      CUDA_MEMSET_NODE_PARAMS params{};
+      params.dst = nodeParams->memset.dst;
+      params.pitch = nodeParams->memset.pitch;
+      params.value = nodeParams->memset.value;
+      params.elementSize = nodeParams->memset.elementSize;
+      params.width = nodeParams->memset.width;
+      params.height = nodeParams->memset.height;
+      return cuGraphAddMemsetNode(phGraphNode, hGraph, dependencies,
+                                  numDependencies, &params, nullptr);
+    }
+    case 3:  // host
+      return cuGraphAddHostNode(phGraphNode, hGraph, dependencies,
+                                numDependencies, &nodeParams->host);
+    case 4: {  // child graph
+      CUgraph child = nodeParams->graph.graph;
+      CUresult result = cuGraphAddChildGraphNode(
+          phGraphNode, hGraph, dependencies, numDependencies, child);
+      if (result == CUDA_SUCCESS && nodeParams->graph.ownership == 1 &&
+          child != hGraph)
+        cuGraphDestroy(child);
+      return result;
+    }
+    case 5:  // empty
+      return cuGraphAddEmptyNode(phGraphNode, hGraph, dependencies,
+                                 numDependencies);
+    case 6:  // wait event
+      return cuGraphAddEventWaitNode(phGraphNode, hGraph, dependencies,
+                                     numDependencies,
+                                     nodeParams->eventWait.event);
+    case 7:  // event record
+      return cuGraphAddEventRecordNode(phGraphNode, hGraph, dependencies,
+                                       numDependencies,
+                                       nodeParams->eventRecord.event);
+    case 13: {  // conditional
+      CUresult ctx = check_ctx(nodeParams->conditional.ctx,
+                               "cuGraphAddNode: foreign context");
+      if (ctx != CUDA_SUCCESS) return ctx;
+      cudaGraphNodeParams params{};
+      params.type = cudaGraphNodeTypeConditional;
+      params.conditional.handle =
+          static_cast<cudaGraphConditionalHandle>(
+              nodeParams->conditional.handle);
+      // Driver if/while/switch = 0/1/2; runtime if/while/switch
+      // values are if=0, while=1, switch=2 as well.
+      params.conditional.type = static_cast<cudaGraphConditionalNodeType>(
+          nodeParams->conditional.type);
+      params.conditional.size = nodeParams->conditional.size;
+      cudaGraphNode_t node = nullptr;
+      CUresult result = map_error(cudaGraphAddNode(
+          &node, rt_graph(hGraph), rt_deps(dependencies), numDependencies,
+          &params));
+      if (result == CUDA_SUCCESS) {
+        nodeParams->conditional.phGraph_out =
+            reinterpret_cast<CUgraph *>(params.conditional.phGraph_out);
+        if (phGraphNode) *phGraphNode = drv_node(node);
+      }
+      return result;
+    }
+    case 8:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+      return not_supported(
+          "cuGraphAddNode: external-semaphore, memory alloc/free and "
+          "batch memory-op nodes are not supported by FlashGPU-Sim");
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+}
+
+CUresult CUDAAPI cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                const CUgraphNode *dependencies,
+                                size_t numDependencies,
+                                GraphNodeParams *nodeParams) {
+  return drv_add_node_params(phGraphNode, hGraph, dependencies, numDependencies,
+                         nodeParams);
+}
+CUresult CUDAAPI cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
+                                   const CUgraphNode *dependencies,
+                                   const EdgeData *dependencyData,
+                                   size_t numDependencies,
+                                   GraphNodeParams *nodeParams) {
+  CUresult edges = check_edge_data(
+      dependencyData, numDependencies,
+      "cuGraphAddNode: non-default dependency ports are not supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return drv_add_node_params(phGraphNode, hGraph, dependencies, numDependencies,
+                         nodeParams);
+}
+
+// -- Node parameter get/set -------------------------------------------------
+
+CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode hNode,
+                                            CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaKernelNodeParams params{};
+  CUresult result =
+      map_error(cudaGraphKernelNodeGetParams(rt_node(hNode), &params));
+  if (result == CUDA_SUCCESS) from_rt_kernel(params, nodeParams);
+  return result;
+}
+CUresult CUDAAPI cuGraphKernelNodeGetParams_v2(CUgraphNode hNode,
+                                               KernelNodeParamsV2 *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaKernelNodeParams params{};
+  CUresult result =
+      map_error(cudaGraphKernelNodeGetParams(rt_node(hNode), &params));
+  if (result == CUDA_SUCCESS) from_rt_kernel_v2(params, nodeParams);
+  return result;
+}
+CUresult CUDAAPI cuGraphKernelNodeSetParams(
+    CUgraphNode hNode, const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaKernelNodeParams params = to_rt_kernel(nodeParams);
+  return map_error(cudaGraphKernelNodeSetParams(rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphKernelNodeSetParams_v2(
+    CUgraphNode hNode, const KernelNodeParamsV2 *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ctx = check_ctx(nodeParams->ctx,
+                           "cuGraphKernelNodeSetParams: foreign context");
+  if (ctx != CUDA_SUCCESS) return ctx;
+  cudaKernelNodeParams params = to_rt_kernel_v2(nodeParams);
+  return map_error(cudaGraphKernelNodeSetParams(rt_node(hNode), &params));
+}
+
+CUresult CUDAAPI cuGraphMemcpyNodeGetParams(CUgraphNode hNode,
+                                            CUDA_MEMCPY3D *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaMemcpy3DParms params{};
+  CUresult result =
+      map_error(cudaGraphMemcpyNodeGetParams(rt_node(hNode), &params));
+  if (result == CUDA_SUCCESS) from_rt_memcpy(params, nodeParams);
+  return result;
+}
+CUresult CUDAAPI cuGraphMemcpyNodeSetParams(CUgraphNode hNode,
+                                            const CUDA_MEMCPY3D *nodeParams) {
+  cudaMemcpy3DParms params{};
+  CUresult converted = to_rt_memcpy(nodeParams, &params);
+  if (converted != CUDA_SUCCESS) return converted;
+  return map_error(cudaGraphMemcpyNodeSetParams(rt_node(hNode), &params));
+}
+
+CUresult CUDAAPI cuGraphMemsetNodeGetParams(
+    CUgraphNode hNode, CUDA_MEMSET_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaMemsetParams params{};
+  CUresult result =
+      map_error(cudaGraphMemsetNodeGetParams(rt_node(hNode), &params));
+  if (result == CUDA_SUCCESS) from_rt_memset(params, nodeParams);
+  return result;
+}
+CUresult CUDAAPI cuGraphMemsetNodeSetParams(
+    CUgraphNode hNode, const CUDA_MEMSET_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaMemsetParams params = to_rt_memset(nodeParams);
+  return map_error(cudaGraphMemsetNodeSetParams(rt_node(hNode), &params));
+}
+
+CUresult CUDAAPI cuGraphHostNodeGetParams(CUgraphNode hNode,
+                                          CUDA_HOST_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaHostNodeParams params{};
+  CUresult result =
+      map_error(cudaGraphHostNodeGetParams(rt_node(hNode), &params));
+  if (result == CUDA_SUCCESS) {
+    nodeParams->fn = reinterpret_cast<CUhostFn>(params.fn);
+    nodeParams->userData = params.userData;
+  }
+  return result;
+}
+CUresult CUDAAPI cuGraphHostNodeSetParams(
+    CUgraphNode hNode, const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaHostNodeParams params{};
+  params.fn = reinterpret_cast<cudaHostFn_t>(nodeParams->fn);
+  params.userData = nodeParams->userData;
+  return map_error(cudaGraphHostNodeSetParams(rt_node(hNode), &params));
+}
+
+CUresult CUDAAPI cuGraphChildGraphNodeGetGraph(CUgraphNode hNode,
+                                               CUgraph *phGraph) {
+  if (!phGraph) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraph_t graph = nullptr;
+  CUresult result =
+      map_error(cudaGraphChildGraphNodeGetGraph(rt_node(hNode), &graph));
+  *phGraph = drv_graph(graph);
+  return result;
+}
+
+CUresult CUDAAPI cuGraphEventRecordNodeGetEvent(CUgraphNode hNode,
+                                                CUevent *event_out) {
+  if (!event_out) return CUDA_ERROR_INVALID_VALUE;
+  cudaEvent_t event = nullptr;
+  CUresult result =
+      map_error(cudaGraphEventRecordNodeGetEvent(rt_node(hNode), &event));
+  *event_out = reinterpret_cast<CUevent>(event);
+  return result;
+}
+CUresult CUDAAPI cuGraphEventRecordNodeSetEvent(CUgraphNode hNode,
+                                                CUevent event) {
+  return map_error(
+      cudaGraphEventRecordNodeSetEvent(rt_node(hNode), rt_event(event)));
+}
+CUresult CUDAAPI cuGraphEventWaitNodeGetEvent(CUgraphNode hNode,
+                                              CUevent *event_out) {
+  if (!event_out) return CUDA_ERROR_INVALID_VALUE;
+  cudaEvent_t event = nullptr;
+  CUresult result =
+      map_error(cudaGraphEventWaitNodeGetEvent(rt_node(hNode), &event));
+  *event_out = reinterpret_cast<CUevent>(event);
+  return result;
+}
+CUresult CUDAAPI cuGraphEventWaitNodeSetEvent(CUgraphNode hNode,
+                                              CUevent event) {
+  return map_error(
+      cudaGraphEventWaitNodeSetEvent(rt_node(hNode), rt_event(event)));
+}
+
+// Kernel node attributes: CUkernelNodeAttrID is CUlaunchAttributeID
+// and CUkernelNodeAttrValue is the 64-byte CUlaunchAttributeValue
+// union, layout-identical to the runtime pair.
+CUresult CUDAAPI cuGraphKernelNodeGetAttribute(CUgraphNode hNode, int attr,
+                                               void *value_out) {
+  if (!value_out) return CUDA_ERROR_INVALID_VALUE;
+  return map_error(cudaGraphKernelNodeGetAttribute(
+      rt_node(hNode), static_cast<cudaKernelNodeAttrID>(attr),
+      static_cast<cudaKernelNodeAttrValue *>(value_out)));
+}
+CUresult CUDAAPI cuGraphKernelNodeSetAttribute(CUgraphNode hNode, int attr,
+                                               const void *value) {
+  if (!value) return CUDA_ERROR_INVALID_VALUE;
+  return map_error(cudaGraphKernelNodeSetAttribute(
+      rt_node(hNode), static_cast<cudaKernelNodeAttrID>(attr),
+      static_cast<const cudaKernelNodeAttrValue *>(value)));
+}
+CUresult CUDAAPI cuGraphKernelNodeCopyAttributes(CUgraphNode dst,
+                                                 CUgraphNode src) {
+  // Note the driver argument order is (dst, src); the runtime order
+  // is (src, dst).
+  return map_error(
+      cudaGraphKernelNodeCopyAttributes(rt_node(src), rt_node(dst)));
+}
+
+// Fail-closed parameter accessors for unmodelled node kinds.
+#define DRV_GRAPH_UNSUPPORTED_PARAMS(Name, Sig)                             \
+  CUresult CUDAAPI Name Sig {                                               \
+    return not_supported(#Name " is not supported by FlashGPU-Sim");        \
+  }
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphExternalSemaphoresSignalNodeGetParams,
+                             (CUgraphNode, OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphExternalSemaphoresSignalNodeSetParams,
+                             (CUgraphNode, const OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphExternalSemaphoresWaitNodeGetParams,
+                             (CUgraphNode, OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphExternalSemaphoresWaitNodeSetParams,
+                             (CUgraphNode, const OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphBatchMemOpNodeGetParams,
+                             (CUgraphNode, OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphBatchMemOpNodeSetParams,
+                             (CUgraphNode, const OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphMemAllocNodeGetParams,
+                             (CUgraphNode, OpaqueNodeParams *))
+DRV_GRAPH_UNSUPPORTED_PARAMS(cuGraphMemFreeNodeGetParams,
+                             (CUgraphNode, CUdeviceptr *))
+#undef DRV_GRAPH_UNSUPPORTED_PARAMS
+
+// Unified node parameter update.
+static CUresult set_node_params_drv(CUgraphNode hNode,
+                                    GraphNodeParams *nodeParams,
+                                    CUgraphExec hGraphExec) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  const bool exec = hGraphExec != nullptr;
+  switch (nodeParams->type) {
+    case 0: {
+      CUresult ctx = check_ctx(nodeParams->kernel.ctx,
+                               "cuGraphNodeSetParams: foreign context");
+      if (ctx != CUDA_SUCCESS) return ctx;
+      cudaKernelNodeParams params = to_rt_kernel_v2(&nodeParams->kernel);
+      return map_error(exec ? cudaGraphExecKernelNodeSetParams(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  &params)
+                            : cudaGraphKernelNodeSetParams(rt_node(hNode),
+                                                           &params));
+    }
+    case 1: {
+      if (nodeParams->memcpy.flags != 0) return CUDA_ERROR_INVALID_VALUE;
+      cudaMemcpy3DParms params{};
+      CUresult converted =
+          to_rt_memcpy(&nodeParams->memcpy.copyParams, &params);
+      if (converted != CUDA_SUCCESS) return converted;
+      return map_error(exec ? cudaGraphExecMemcpyNodeSetParams(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  &params)
+                            : cudaGraphMemcpyNodeSetParams(rt_node(hNode),
+                                                           &params));
+    }
+    case 2: {
+      CUDA_MEMSET_NODE_PARAMS base{};
+      base.dst = nodeParams->memset.dst;
+      base.pitch = nodeParams->memset.pitch;
+      base.value = nodeParams->memset.value;
+      base.elementSize = nodeParams->memset.elementSize;
+      base.width = nodeParams->memset.width;
+      base.height = nodeParams->memset.height;
+      cudaMemsetParams params = to_rt_memset(&base);
+      return map_error(exec ? cudaGraphExecMemsetNodeSetParams(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  &params)
+                            : cudaGraphMemsetNodeSetParams(rt_node(hNode),
+                                                           &params));
+    }
+    case 3: {
+      cudaHostNodeParams params{};
+      params.fn = reinterpret_cast<cudaHostFn_t>(nodeParams->host.fn);
+      params.userData = nodeParams->host.userData;
+      return map_error(exec ? cudaGraphExecHostNodeSetParams(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  &params)
+                            : cudaGraphHostNodeSetParams(rt_node(hNode),
+                                                         &params));
+    }
+    case 4: {
+      CUgraph child = nodeParams->graph.graph;
+      CUresult result = map_error(
+          exec ? cudaGraphExecChildGraphNodeSetParams(
+                     rt_exec(hGraphExec), rt_node(hNode), rt_graph(child))
+               : [&] {
+                   // Template child-graph replacement goes through
+                   // the runtime unified setter.
+                   cudaGraphNodeParams params{};
+                   params.type = cudaGraphNodeTypeGraph;
+                   params.graph.graph = rt_graph(child);
+                   return cudaGraphNodeSetParams(rt_node(hNode), &params);
+                 }());
+      if (result == CUDA_SUCCESS && nodeParams->graph.ownership == 1)
+        cuGraphDestroy(child);
+      return result;
+    }
+    case 5: {  // empty: nothing to update, but validate the node
+      CUgraphNodeType type = CU_GRAPH_NODE_TYPE_COUNT;
+      CUresult result = cuGraphNodeGetType(hNode, &type);
+      if (result != CUDA_SUCCESS) return result;
+      return (int)type == 5 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    }
+    case 6:
+      return map_error(exec ? cudaGraphExecEventWaitNodeSetEvent(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  rt_event(nodeParams->eventWait.event))
+                            : cudaGraphEventWaitNodeSetEvent(
+                                  rt_node(hNode),
+                                  rt_event(nodeParams->eventWait.event)));
+    case 7:
+      return map_error(exec ? cudaGraphExecEventRecordNodeSetEvent(
+                                  rt_exec(hGraphExec), rt_node(hNode),
+                                  rt_event(nodeParams->eventRecord.event))
+                            : cudaGraphEventRecordNodeSetEvent(
+                                  rt_node(hNode),
+                                  rt_event(nodeParams->eventRecord.event)));
+    case 13:
+      return not_supported(
+          "cuGraphNodeSetParams: conditional node parameters cannot "
+          "be changed");
+    case 8:
+    case 9:
+    case 10:
+    case 11:
+    case 12:
+      return not_supported(
+          "cuGraphNodeSetParams: external-semaphore, memory "
+          "alloc/free and batch memory-op nodes are not supported "
+          "by FlashGPU-Sim");
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+}
+
+CUresult CUDAAPI cuGraphNodeSetParams(CUgraphNode hNode,
+                                      GraphNodeParams *nodeParams) {
+  return set_node_params_drv(hNode, nodeParams, nullptr);
+}
+CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec hGraphExec,
+                                          CUgraphNode hNode,
+                                          GraphNodeParams *nodeParams) {
+  if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
+  return set_node_params_drv(hNode, nodeParams, hGraphExec);
+}
+
+// -- Inspection / dependencies ----------------------------------------------
+
+CUresult CUDAAPI cuGraphGetNodes(CUgraph hGraph, CUgraphNode *nodes,
+                                 size_t *numNodes) {
+  return map_error(cudaGraphGetNodes(
+      rt_graph(hGraph), reinterpret_cast<cudaGraphNode_t *>(nodes),
+      numNodes));
+}
+CUresult CUDAAPI cuGraphGetRootNodes(CUgraph hGraph, CUgraphNode *rootNodes,
+                                     size_t *numRootNodes) {
+  return map_error(cudaGraphGetRootNodes(
+      rt_graph(hGraph), reinterpret_cast<cudaGraphNode_t *>(rootNodes),
+      numRootNodes));
+}
+CUresult CUDAAPI cuGraphGetEdges(CUgraph hGraph, CUgraphNode *from,
+                                 CUgraphNode *to, size_t *numEdges) {
+  return map_error(cudaGraphGetEdges(
+      rt_graph(hGraph), reinterpret_cast<cudaGraphNode_t *>(from),
+      reinterpret_cast<cudaGraphNode_t *>(to), numEdges));
+}
+CUresult CUDAAPI cuGraphGetEdges_v2(CUgraph hGraph, CUgraphNode *from,
+                                    CUgraphNode *to, EdgeData *edgeData,
+                                    size_t *numEdges) {
+  if (edgeData && numEdges)
+    memset(edgeData, 0, *numEdges * sizeof(EdgeData));
+  return cuGraphGetEdges(hGraph, from, to, numEdges);
+}
+CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode hNode,
+                                    CUgraphNodeType *type) {
+  if (!type) return CUDA_ERROR_INVALID_VALUE;
+  enum cudaGraphNodeType rt_type;
+  CUresult result = map_error(cudaGraphNodeGetType(rt_node(hNode), &rt_type));
+  if (result == CUDA_SUCCESS)
+    *type = static_cast<CUgraphNodeType>(drv_node_type(rt_type));
+  return result;
+}
+CUresult CUDAAPI cuGraphNodeGetDependencies(CUgraphNode hNode,
+                                            CUgraphNode *dependencies,
+                                            size_t *numDependencies) {
+  return map_error(cudaGraphNodeGetDependencies(
+      rt_node(hNode), reinterpret_cast<cudaGraphNode_t *>(dependencies),
+      numDependencies));
+}
+CUresult CUDAAPI cuGraphNodeGetDependencies_v2(CUgraphNode hNode,
+                                               CUgraphNode *dependencies,
+                                               EdgeData *edgeData,
+                                               size_t *numDependencies) {
+  if (edgeData && numDependencies)
+    memset(edgeData, 0, *numDependencies * sizeof(EdgeData));
+  return cuGraphNodeGetDependencies(hNode, dependencies, numDependencies);
+}
+CUresult CUDAAPI cuGraphNodeGetDependentNodes(CUgraphNode hNode,
+                                              CUgraphNode *dependentNodes,
+                                              size_t *numDependentNodes) {
+  return map_error(cudaGraphNodeGetDependentNodes(
+      rt_node(hNode), reinterpret_cast<cudaGraphNode_t *>(dependentNodes),
+      numDependentNodes));
+}
+CUresult CUDAAPI cuGraphNodeGetDependentNodes_v2(CUgraphNode hNode,
+                                                 CUgraphNode *dependentNodes,
+                                                 EdgeData *edgeData,
+                                                 size_t *numDependentNodes) {
+  if (edgeData && numDependentNodes)
+    memset(edgeData, 0, *numDependentNodes * sizeof(EdgeData));
+  return cuGraphNodeGetDependentNodes(hNode, dependentNodes,
+                                      numDependentNodes);
+}
+CUresult CUDAAPI cuGraphAddDependencies(CUgraph hGraph,
+                                        const CUgraphNode *from,
+                                        const CUgraphNode *to,
+                                        size_t numDependencies) {
+  return map_error(cudaGraphAddDependencies(
+      rt_graph(hGraph), rt_deps(from), rt_deps(to), numDependencies));
+}
+CUresult CUDAAPI cuGraphAddDependencies_v2(CUgraph hGraph,
+                                           const CUgraphNode *from,
+                                           const CUgraphNode *to,
+                                           const EdgeData *edgeData,
+                                           size_t numDependencies) {
+  CUresult edges = check_edge_data(
+      edgeData, numDependencies,
+      "cuGraphAddDependencies: non-default dependency ports are not "
+      "supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return cuGraphAddDependencies(hGraph, from, to, numDependencies);
+}
+CUresult CUDAAPI cuGraphRemoveDependencies(CUgraph hGraph,
+                                           const CUgraphNode *from,
+                                           const CUgraphNode *to,
+                                           size_t numDependencies) {
+  return map_error(cudaGraphRemoveDependencies(
+      rt_graph(hGraph), rt_deps(from), rt_deps(to), numDependencies));
+}
+CUresult CUDAAPI cuGraphRemoveDependencies_v2(CUgraph hGraph,
+                                              const CUgraphNode *from,
+                                              const CUgraphNode *to,
+                                              const EdgeData *edgeData,
+                                              size_t numDependencies) {
+  CUresult edges = check_edge_data(
+      edgeData, numDependencies,
+      "cuGraphRemoveDependencies: non-default dependency ports are "
+      "not supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return cuGraphRemoveDependencies(hGraph, from, to, numDependencies);
+}
+
+// -- Instantiation / executable graphs --------------------------------------
+
+CUresult CUDAAPI cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec,
+                                             CUgraph hGraph,
+                                             unsigned long long flags) {
+  if (!phGraphExec) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraphExec_t exec = nullptr;
+  CUresult result =
+      map_error(cudaGraphInstantiateWithFlags(&exec, rt_graph(hGraph), flags));
+  *phGraphExec = reinterpret_cast<CUgraphExec>(exec);
+  return result;
+}
+// Pre-flags form: error node + log buffer.  The log is a short
+// human-readable reason; the structured result is the error node.
+CUresult CUDAAPI cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
+                                    CUgraphNode *phErrorNode, char *logBuffer,
+                                    size_t bufferSize) {
+  if (!phGraphExec) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraphInstantiateParams params{};
+  params.flags = 0;
+  cudaGraphExec_t exec = nullptr;
+  CUresult result = map_error(cudaGraphInstantiateWithParams(
+      &exec, rt_graph(hGraph), &params));
+  *phGraphExec = reinterpret_cast<CUgraphExec>(exec);
+  if (phErrorNode) *phErrorNode = drv_node(params.errNode_out);
+  if (logBuffer && bufferSize > 0) {
+    const char *message =
+        result == CUDA_SUCCESS
+            ? ""
+            : "graph instantiation failed (see error node)";
+    snprintf(logBuffer, bufferSize, "%s", message);
+  }
+  return result;
+}
+CUresult CUDAAPI cuGraphInstantiateWithParams(
+    CUgraphExec *phGraphExec, CUgraph hGraph,
+    InstantiateParams *instantiateParams) {
+  if (!phGraphExec || !instantiateParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraphInstantiateParams params{};
+  params.flags = instantiateParams->flags;
+  cudaGraphExec_t exec = nullptr;
+  CUresult result = map_error(cudaGraphInstantiateWithParams(
+      &exec, rt_graph(hGraph), &params));
+  *phGraphExec = reinterpret_cast<CUgraphExec>(exec);
+  instantiateParams->hErrNode_out = drv_node(params.errNode_out);
+  instantiateParams->result_out = static_cast<int>(params.result_out);
+  return result;
+}
+CUresult CUDAAPI cuGraphInstantiateWithParams_ptsz(
+    CUgraphExec *phGraphExec, CUgraph hGraph,
+    InstantiateParams *instantiateParams) {
+  return cuGraphInstantiateWithParams(phGraphExec, hGraph,
+                                      instantiateParams);
+}
+
+CUresult CUDAAPI cuGraphExecDestroy(CUgraphExec hGraphExec) {
+  return map_error(cudaGraphExecDestroy(rt_exec(hGraphExec)));
+}
+CUresult CUDAAPI cuGraphExecGetFlags(CUgraphExec hGraphExec,
+                                     cuuint64_t *flags) {
+  unsigned long long rt_flags = 0;
+  CUresult result =
+      map_error(cudaGraphExecGetFlags(rt_exec(hGraphExec), &rt_flags));
+  if (flags) *flags = static_cast<cuuint64_t>(rt_flags);
+  return result;
+}
+CUresult CUDAAPI cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream) {
+  return map_error(cudaGraphUpload(rt_exec(hGraphExec), rt_stream(hStream)));
+}
+CUresult CUDAAPI cuGraphUpload_ptsz(CUgraphExec hGraphExec,
+                                    CUstream hStream) {
+  return cuGraphUpload(hGraphExec, hStream);
+}
+CUresult CUDAAPI cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+  return map_error(cudaGraphLaunch(rt_exec(hGraphExec), rt_stream(hStream)));
+}
+CUresult CUDAAPI cuGraphLaunch_ptsz(CUgraphExec hGraphExec,
+                                    CUstream hStream) {
+  return cuGraphLaunch(hGraphExec, hStream);
+}
+
+CUresult CUDAAPI cuGraphNodeSetEnabled(CUgraphExec hGraphExec,
+                                       CUgraphNode hNode,
+                                       unsigned int isEnabled) {
+  return map_error(cudaGraphNodeSetEnabled(rt_exec(hGraphExec),
+                                           rt_node(hNode), isEnabled));
+}
+CUresult CUDAAPI cuGraphNodeGetEnabled(CUgraphExec hGraphExec,
+                                       CUgraphNode hNode,
+                                       unsigned int *isEnabled) {
+  return map_error(cudaGraphNodeGetEnabled(rt_exec(hGraphExec),
+                                           rt_node(hNode), isEnabled));
+}
+
+// Exec node parameter updates.
+CUresult CUDAAPI cuGraphExecKernelNodeSetParams(
+    CUgraphExec hGraphExec, CUgraphNode hNode,
+    const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaKernelNodeParams params = to_rt_kernel(nodeParams);
+  return map_error(cudaGraphExecKernelNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphExecKernelNodeSetParams_v2(
+    CUgraphExec hGraphExec, CUgraphNode hNode,
+    const KernelNodeParamsV2 *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  CUresult ctx = check_ctx(nodeParams->ctx,
+                           "cuGraphExecKernelNodeSetParams: foreign "
+                           "context");
+  if (ctx != CUDA_SUCCESS) return ctx;
+  cudaKernelNodeParams params = to_rt_kernel_v2(nodeParams);
+  return map_error(cudaGraphExecKernelNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec,
+                                                CUgraphNode hNode,
+                                                const CUDA_MEMCPY3D *copyParams,
+                                                CUcontext ctx) {
+  CUresult checked =
+      check_ctx(ctx, "cuGraphExecMemcpyNodeSetParams: foreign context");
+  if (checked != CUDA_SUCCESS) return checked;
+  cudaMemcpy3DParms params{};
+  CUresult converted = to_rt_memcpy(copyParams, &params);
+  if (converted != CUDA_SUCCESS) return converted;
+  return map_error(cudaGraphExecMemcpyNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphExecMemsetNodeSetParams(
+    CUgraphExec hGraphExec, CUgraphNode hNode,
+    const CUDA_MEMSET_NODE_PARAMS *memsetParams, CUcontext ctx) {
+  if (!memsetParams) return CUDA_ERROR_INVALID_VALUE;
+  CUresult checked =
+      check_ctx(ctx, "cuGraphExecMemsetNodeSetParams: foreign context");
+  if (checked != CUDA_SUCCESS) return checked;
+  cudaMemsetParams params = to_rt_memset(memsetParams);
+  return map_error(cudaGraphExecMemsetNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphExecHostNodeSetParams(
+    CUgraphExec hGraphExec, CUgraphNode hNode,
+    const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  if (!nodeParams) return CUDA_ERROR_INVALID_VALUE;
+  cudaHostNodeParams params{};
+  params.fn = reinterpret_cast<cudaHostFn_t>(nodeParams->fn);
+  params.userData = nodeParams->userData;
+  return map_error(cudaGraphExecHostNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), &params));
+}
+CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec,
+                                                    CUgraphNode hNode,
+                                                    CUgraph childGraph) {
+  return map_error(cudaGraphExecChildGraphNodeSetParams(
+      rt_exec(hGraphExec), rt_node(hNode), rt_graph(childGraph)));
+}
+CUresult CUDAAPI cuGraphExecEventRecordNodeSetEvent(CUgraphExec hGraphExec,
+                                                    CUgraphNode hNode,
+                                                    CUevent event) {
+  return map_error(cudaGraphExecEventRecordNodeSetEvent(
+      rt_exec(hGraphExec), rt_node(hNode), rt_event(event)));
+}
+CUresult CUDAAPI cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec,
+                                                  CUgraphNode hNode,
+                                                  CUevent event) {
+  return map_error(cudaGraphExecEventWaitNodeSetEvent(
+      rt_exec(hGraphExec), rt_node(hNode), rt_event(event)));
+}
+#define DRV_GRAPH_UNSUPPORTED_EXEC(Name)                                    \
+  CUresult CUDAAPI Name(CUgraphExec, CUgraphNode,                           \
+                        const OpaqueNodeParams *) {                         \
+    return not_supported(#Name " is not supported by FlashGPU-Sim");        \
+  }
+DRV_GRAPH_UNSUPPORTED_EXEC(cuGraphExecExternalSemaphoresSignalNodeSetParams)
+DRV_GRAPH_UNSUPPORTED_EXEC(cuGraphExecExternalSemaphoresWaitNodeSetParams)
+DRV_GRAPH_UNSUPPORTED_EXEC(cuGraphExecBatchMemOpNodeSetParams)
+#undef DRV_GRAPH_UNSUPPORTED_EXEC
+
+CUresult CUDAAPI cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph,
+                                      ExecUpdateResultInfo *resultInfo) {
+  cudaGraphExecUpdateResultInfo info{};
+  CUresult result = map_error(cudaGraphExecUpdate(
+      rt_exec(hGraphExec), rt_graph(hGraph), resultInfo ? &info : nullptr));
+  if (resultInfo) {
+    resultInfo->result = static_cast<int>(info.result);
+    resultInfo->errorNode = drv_node(info.errorNode);
+    resultInfo->errorFromNode = drv_node(info.errorFromNode);
+  }
+  return result;
+}
+CUresult CUDAAPI cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
+                                   CUgraphNode *hErrorNode_out,
+                                   int *updateResult_out) {
+  ExecUpdateResultInfo info{};
+  CUresult result = cuGraphExecUpdate_v2(hGraphExec, hGraph, &info);
+  if (hErrorNode_out) *hErrorNode_out = info.errorNode;
+  if (updateResult_out) *updateResult_out = info.result;
+  return result;
+}
+
+// -- User objects / conditional handles -------------------------------------
+
+CUresult CUDAAPI cuUserObjectCreate(void **object_out, void *ptr,
+                                    CUhostFn destroy,
+                                    unsigned int initialRefcount,
+                                    unsigned int flags) {
+  if (!object_out) return CUDA_ERROR_INVALID_VALUE;
+  cudaUserObject_t object = nullptr;
+  CUresult result = map_error(cudaUserObjectCreate(
+      &object, ptr, reinterpret_cast<cudaHostFn_t>(destroy),
+      initialRefcount, flags));
+  *object_out = reinterpret_cast<void *>(object);
+  return result;
+}
+CUresult CUDAAPI cuUserObjectRetain(void *object, unsigned int count) {
+  return map_error(cudaUserObjectRetain(
+      reinterpret_cast<cudaUserObject_t>(object), count));
+}
+CUresult CUDAAPI cuUserObjectRelease(void *object, unsigned int count) {
+  return map_error(cudaUserObjectRelease(
+      reinterpret_cast<cudaUserObject_t>(object), count));
+}
+CUresult CUDAAPI cuGraphRetainUserObject(CUgraph graph, void *object,
+                                         unsigned int count,
+                                         unsigned int flags) {
+  return map_error(cudaGraphRetainUserObject(
+      rt_graph(graph), reinterpret_cast<cudaUserObject_t>(object), count,
+      flags));
+}
+CUresult CUDAAPI cuGraphReleaseUserObject(CUgraph graph, void *object,
+                                          unsigned int count) {
+  return map_error(cudaGraphReleaseUserObject(
+      rt_graph(graph), reinterpret_cast<cudaUserObject_t>(object), count));
+}
+
+CUresult CUDAAPI cuGraphConditionalHandleCreate(
+    cuuint64_t *pHandle_out, CUgraph hGraph, CUcontext ctx,
+    unsigned int defaultLaunchValue, unsigned int flags) {
+  if (!pHandle_out) return CUDA_ERROR_INVALID_VALUE;
+  CUresult checked =
+      check_ctx(ctx, "cuGraphConditionalHandleCreate: foreign context");
+  if (checked != CUDA_SUCCESS) return checked;
+  cudaGraphConditionalHandle handle = 0;
+  CUresult result = map_error(cudaGraphConditionalHandleCreate(
+      &handle, rt_graph(hGraph), defaultLaunchValue, flags));
+  *pHandle_out = static_cast<cuuint64_t>(handle);
+  return result;
+}
+
+// -- Graph memory attributes ------------------------------------------------
+// Graph memory is not separately reserved in the simulator (nodes
+// replay through the ordinary stream queue), so usage reads as zero
+// and trim is a no-op, matching the runtime layer.
+
+CUresult CUDAAPI cuDeviceGetGraphMemAttribute(CUdevice device, int attr,
+                                              void *value) {
+  if (device != 0) return CUDA_ERROR_INVALID_DEVICE;
+  return map_error(cudaDeviceGetGraphMemAttribute(
+      device, static_cast<cudaGraphMemAttributeType>(attr), value));
+}
+CUresult CUDAAPI cuDeviceSetGraphMemAttribute(CUdevice device, int attr,
+                                              void *value) {
+  if (device != 0) return CUDA_ERROR_INVALID_DEVICE;
+  return map_error(cudaDeviceSetGraphMemAttribute(
+      device, static_cast<cudaGraphMemAttributeType>(attr), value));
+}
+CUresult CUDAAPI cuDeviceGraphMemTrim(CUdevice device) {
+  if (device != 0) return CUDA_ERROR_INVALID_DEVICE;
+  return map_error(cudaDeviceGraphMemTrim(device));
+}
+
+// -- Stream capture ---------------------------------------------------------
+// Capture state lives in the runtime layer, so work issued through
+// either API on a capturing stream is recorded into the same graph.
+
+CUresult CUDAAPI cuThreadExchangeStreamCaptureMode(
+    CUstreamCaptureMode *mode) {
+  if (!mode) return CUDA_ERROR_INVALID_VALUE;
+  enum cudaStreamCaptureMode rt_mode =
+      static_cast<enum cudaStreamCaptureMode>(*mode);
+  CUresult result = map_error(cudaThreadExchangeStreamCaptureMode(&rt_mode));
+  if (result == CUDA_SUCCESS)
+    *mode = static_cast<CUstreamCaptureMode>(rt_mode);
+  return result;
+}
+static CUresult begin_capture_drv(CUstream hStream,
+                                  CUstreamCaptureMode mode) {
+  return map_error(cudaStreamBeginCapture(
+      rt_stream(hStream), static_cast<enum cudaStreamCaptureMode>(mode)));
+}
+// Legacy unversioned symbol: no mode argument (global capture).
+CUresult CUDAAPI cuStreamBeginCapture(CUstream hStream) {
+  return begin_capture_drv(hStream, CU_STREAM_CAPTURE_MODE_GLOBAL);
+}
+CUresult CUDAAPI cuStreamBeginCapture_v2(CUstream hStream,
+                                         CUstreamCaptureMode mode) {
+  return begin_capture_drv(hStream, mode);
+}
+CUresult CUDAAPI cuStreamBeginCapture_ptsz(CUstream hStream) {
+  return begin_capture_drv(hStream, CU_STREAM_CAPTURE_MODE_GLOBAL);
+}
+CUresult CUDAAPI cuStreamBeginCapture_v2_ptsz(CUstream hStream,
+                                              CUstreamCaptureMode mode) {
+  return begin_capture_drv(hStream, mode);
+}
+CUresult CUDAAPI cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph,
+                                             const CUgraphNode *dependencies,
+                                             const EdgeData *dependencyData,
+                                             size_t numDependencies,
+                                             CUstreamCaptureMode mode) {
+  CUresult edges = check_edge_data(
+      dependencyData, numDependencies,
+      "cuStreamBeginCaptureToGraph: non-default dependency ports are "
+      "not supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return map_error(cudaStreamBeginCaptureToGraph(
+      rt_stream(hStream), rt_graph(hGraph), rt_deps(dependencies), nullptr,
+      numDependencies, static_cast<enum cudaStreamCaptureMode>(mode)));
+}
+CUresult CUDAAPI cuStreamBeginCaptureToGraph_ptsz(
+    CUstream hStream, CUgraph hGraph, const CUgraphNode *dependencies,
+    const EdgeData *dependencyData, size_t numDependencies,
+    CUstreamCaptureMode mode) {
+  return cuStreamBeginCaptureToGraph(hStream, hGraph, dependencies,
+                                     dependencyData, numDependencies, mode);
+}
+CUresult CUDAAPI cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
+  if (!phGraph) return CUDA_ERROR_INVALID_VALUE;
+  cudaGraph_t graph = nullptr;
+  CUresult result =
+      map_error(cudaStreamEndCapture(rt_stream(hStream), &graph));
+  *phGraph = drv_graph(graph);
+  return result;
+}
+CUresult CUDAAPI cuStreamEndCapture_ptsz(CUstream hStream, CUgraph *phGraph) {
+  return cuStreamEndCapture(hStream, phGraph);
+}
+CUresult CUDAAPI cuStreamIsCapturing(CUstream hStream,
+                                     CUstreamCaptureStatus *captureStatus) {
+  if (!captureStatus) return CUDA_ERROR_INVALID_VALUE;
+  enum cudaStreamCaptureStatus status;
+  CUresult result =
+      map_error(cudaStreamIsCapturing(rt_stream(hStream), &status));
+  if (result == CUDA_SUCCESS)
+    *captureStatus = static_cast<CUstreamCaptureStatus>(status);
+  return result;
+}
+CUresult CUDAAPI cuStreamIsCapturing_ptsz(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus) {
+  return cuStreamIsCapturing(hStream, captureStatus);
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo(CUstream hStream,
+                                        CUstreamCaptureStatus *captureStatus_out,
+                                        cuuint64_t *id_out) {
+  if (!captureStatus_out) return CUDA_ERROR_INVALID_VALUE;
+  enum cudaStreamCaptureStatus status;
+  CUresult result = map_error(cudaStreamGetCaptureInfo_v2(
+      rt_stream(hStream), &status, id_out, nullptr, nullptr, nullptr));
+  if (result == CUDA_SUCCESS)
+    *captureStatus_out = static_cast<CUstreamCaptureStatus>(status);
+  return result;
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo_v2(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus_out, cuuint64_t *id_out,
+    CUgraph *graph_out, const CUgraphNode **dependencies_out,
+    size_t *numDependencies_out) {
+  if (!captureStatus_out) return CUDA_ERROR_INVALID_VALUE;
+  enum cudaStreamCaptureStatus status;
+  cudaGraph_t graph = nullptr;
+  const cudaGraphNode_t *deps = nullptr;
+  CUresult result = map_error(cudaStreamGetCaptureInfo_v2(
+      rt_stream(hStream), &status, id_out, graph_out ? &graph : nullptr,
+      dependencies_out ? &deps : nullptr, numDependencies_out));
+  if (result == CUDA_SUCCESS) {
+    *captureStatus_out = static_cast<CUstreamCaptureStatus>(status);
+    if (graph_out) *graph_out = drv_graph(graph);
+    if (dependencies_out)
+      *dependencies_out = reinterpret_cast<const CUgraphNode *>(deps);
+  }
+  return result;
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo_v3(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus_out, cuuint64_t *id_out,
+    CUgraph *graph_out, const CUgraphNode **dependencies_out,
+    const EdgeData **edgeData_out, size_t *numDependencies_out) {
+  // Edge annotations are all default ports; hand out a zeroed array
+  // sized to the dependency count, valid until the next call on this
+  // thread (the same lifetime CUDA gives the dependencies array).
+  static thread_local std::vector<EdgeData> edge_storage;
+  CUresult result = cuStreamGetCaptureInfo_v2(
+      hStream, captureStatus_out, id_out, graph_out, dependencies_out,
+      numDependencies_out);
+  if (edgeData_out) {
+    const size_t count =
+        (result == CUDA_SUCCESS && numDependencies_out)
+            ? *numDependencies_out
+            : 0;
+    edge_storage.assign(count, EdgeData{});
+    *edgeData_out = count ? edge_storage.data() : nullptr;
+  }
+  return result;
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo_ptsz(CUstream hStream,
+                                             CUstreamCaptureStatus *captureStatus_out,
+                                             cuuint64_t *id_out) {
+  return cuStreamGetCaptureInfo(hStream, captureStatus_out, id_out);
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo_v2_ptsz(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus_out, cuuint64_t *id_out,
+    CUgraph *graph_out, const CUgraphNode **dependencies_out,
+    size_t *numDependencies_out) {
+  return cuStreamGetCaptureInfo_v2(hStream, captureStatus_out, id_out,
+                                   graph_out, dependencies_out,
+                                   numDependencies_out);
+}
+CUresult CUDAAPI cuStreamGetCaptureInfo_v3_ptsz(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus_out, cuuint64_t *id_out,
+    CUgraph *graph_out, const CUgraphNode **dependencies_out,
+    const EdgeData **edgeData_out, size_t *numDependencies_out) {
+  return cuStreamGetCaptureInfo_v3(hStream, captureStatus_out, id_out,
+                                   graph_out, dependencies_out, edgeData_out,
+                                   numDependencies_out);
+}
+CUresult CUDAAPI cuStreamUpdateCaptureDependencies(CUstream hStream,
+                                                   CUgraphNode *dependencies,
+                                                   size_t numDependencies,
+                                                   unsigned int flags) {
+  return map_error(cudaStreamUpdateCaptureDependencies(
+      rt_stream(hStream),
+      reinterpret_cast<cudaGraphNode_t *>(dependencies), numDependencies,
+      flags));
+}
+CUresult CUDAAPI cuStreamUpdateCaptureDependencies_v2(
+    CUstream hStream, CUgraphNode *dependencies,
+    const EdgeData *dependencyData, size_t numDependencies,
+    unsigned int flags) {
+  CUresult edges = check_edge_data(
+      dependencyData, numDependencies,
+      "cuStreamUpdateCaptureDependencies: non-default dependency "
+      "ports are not supported");
+  if (edges != CUDA_SUCCESS) return edges;
+  return cuStreamUpdateCaptureDependencies(hStream, dependencies,
+                                           numDependencies, flags);
+}
+CUresult CUDAAPI cuStreamUpdateCaptureDependencies_ptsz(
+    CUstream hStream, CUgraphNode *dependencies, size_t numDependencies,
+    unsigned int flags) {
+  return cuStreamUpdateCaptureDependencies(hStream, dependencies,
+                                           numDependencies, flags);
+}
+CUresult CUDAAPI cuStreamUpdateCaptureDependencies_v2_ptsz(
+    CUstream hStream, CUgraphNode *dependencies,
+    const EdgeData *dependencyData, size_t numDependencies,
+    unsigned int flags) {
+  return cuStreamUpdateCaptureDependencies_v2(
+      hStream, dependencies, dependencyData, numDependencies, flags);
+}
+
 // Per-thread-default-stream spellings of the stream-taking entry points.
 __host__ cudaError_t CUDARTAPI cudaStreamBeginCapture_ptsz(
     cudaStream_t stream, enum cudaStreamCaptureMode mode) {
@@ -2935,7 +4568,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamIsCapturing_ptsz(
 }
 __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2_ptsz(
     cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
+    cuuint64_t *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out,
     size_t *numDependencies_out) {
   return cudaStreamGetCaptureInfo_v2(stream, captureStatus_out, id_out,
@@ -2944,7 +4577,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2_ptsz(
 }
 __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3_ptsz(
     cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
+    cuuint64_t *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out,
     const cudaGraphEdgeData **edgeData_out, size_t *numDependencies_out) {
   return cudaStreamGetCaptureInfo_v3(stream, captureStatus_out, id_out,

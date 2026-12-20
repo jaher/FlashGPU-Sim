@@ -2,6 +2,7 @@
 // repeated launch, dependencies, exec update, fork/join capture,
 // conditional nodes (IF/ELSE/WHILE/SWITCH, nested, captured bodies),
 // and fail-closed behavior for unsupported nodes / capture-unsafe calls.
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -924,5 +925,378 @@ TEST(CudaGraphs, ConditionalRestrictionsAndExecUpdate) {
   EXPECT_NE(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
   EXPECT_EQ(exec, nullptr);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// ---------------------------------------------------------------------------
+// Driver-API graphs (cuGraph*): the same graph objects as the runtime
+// API, built/inspected/launched through the driver entry points.
+// CUfunction values in this simulator are the registered kernel's
+// host-function pointer, exactly as the runtime layer identifies it.
+// ---------------------------------------------------------------------------
+
+TEST(CudaGraphs, DriverManualGraphLaunchAndUpdate) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0);
+  std::vector<int> host_in(kN), host_out(kN, -7);
+  for (int i = 0; i < kN; i++) host_in[i] = i;
+  g_host_calls = 0;
+  int host_add = 3;
+
+  CUgraph graph = nullptr;
+  ASSERT_EQ(cuGraphCreate(&graph, 0), CUDA_SUCCESS);
+  ASSERT_NE(graph, nullptr);
+
+  // Memcpy H2D node.
+  CUDA_MEMCPY3D copy{};
+  copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+  copy.srcHost = host_in.data();
+  copy.srcPitch = kN * sizeof(int);
+  copy.srcHeight = 1;
+  copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  copy.dstDevice = reinterpret_cast<CUdeviceptr>(device.ptr);
+  copy.dstPitch = kN * sizeof(int);
+  copy.dstHeight = 1;
+  copy.WidthInBytes = kN * sizeof(int);
+  copy.Height = 1;
+  copy.Depth = 1;
+  CUgraphNode memcpy_node = nullptr;
+  ASSERT_EQ(cuGraphAddMemcpyNode(&memcpy_node, graph, nullptr, 0, &copy,
+                                 nullptr),
+            CUDA_SUCCESS);
+  CUDA_MEMCPY3D copy_out{};
+  ASSERT_EQ(cuGraphMemcpyNodeGetParams(memcpy_node, &copy_out), CUDA_SUCCESS);
+  EXPECT_EQ(copy_out.srcMemoryType, CU_MEMORYTYPE_HOST);
+  EXPECT_EQ(copy_out.dstDevice,
+            reinterpret_cast<CUdeviceptr>(device.ptr));
+  EXPECT_EQ(copy_out.WidthInBytes, kN * sizeof(int));
+
+  // Kernel node (current headers resolve this to the _v2 params form).
+  int delta = 10;
+  int n = kN;
+  void *kernel_args[] = {&device.ptr, &delta, &n};
+  CUDA_KERNEL_NODE_PARAMS kernel_params{};
+  kernel_params.func =
+      reinterpret_cast<CUfunction>(reinterpret_cast<void *>(add_kernel));
+  kernel_params.gridDimX = 1;
+  kernel_params.gridDimY = 1;
+  kernel_params.gridDimZ = 1;
+  kernel_params.blockDimX = kN;
+  kernel_params.blockDimY = 1;
+  kernel_params.blockDimZ = 1;
+  kernel_params.kernelParams = kernel_args;
+  CUgraphNode kernel_node = nullptr;
+  ASSERT_EQ(cuGraphAddKernelNode(&kernel_node, graph, &memcpy_node, 1,
+                                 &kernel_params),
+            CUDA_SUCCESS);
+  CUDA_KERNEL_NODE_PARAMS kernel_out{};
+  ASSERT_EQ(cuGraphKernelNodeGetParams(kernel_node, &kernel_out),
+            CUDA_SUCCESS);
+  EXPECT_EQ(kernel_out.func, kernel_params.func);
+  EXPECT_EQ(kernel_out.blockDimX, (unsigned)kN);
+  ASSERT_NE(kernel_out.kernelParams, nullptr);
+  EXPECT_EQ(*static_cast<int *>(kernel_out.kernelParams[1]), 10);
+
+  // Host + empty nodes, chained.
+  CUDA_HOST_NODE_PARAMS host_params{};
+  host_params.fn = host_fn;
+  host_params.userData = &host_add;
+  CUgraphNode host_node = nullptr;
+  ASSERT_EQ(cuGraphAddHostNode(&host_node, graph, &kernel_node, 1,
+                               &host_params),
+            CUDA_SUCCESS);
+  CUgraphNode empty_node = nullptr;
+  ASSERT_EQ(cuGraphAddEmptyNode(&empty_node, graph, &host_node, 1),
+            CUDA_SUCCESS);
+
+  size_t num_nodes = 0;
+  ASSERT_EQ(cuGraphGetNodes(graph, nullptr, &num_nodes), CUDA_SUCCESS);
+  EXPECT_EQ(num_nodes, 4u);
+  size_t num_roots = 0;
+  ASSERT_EQ(cuGraphGetRootNodes(graph, nullptr, &num_roots), CUDA_SUCCESS);
+  EXPECT_EQ(num_roots, 1u);
+  size_t num_edges = 0;
+  ASSERT_EQ(cuGraphGetEdges(graph, nullptr, nullptr, &num_edges),
+            CUDA_SUCCESS);
+  EXPECT_EQ(num_edges, 3u);
+  CUgraphNodeType type;
+  ASSERT_EQ(cuGraphNodeGetType(kernel_node, &type), CUDA_SUCCESS);
+  EXPECT_EQ(type, CU_GRAPH_NODE_TYPE_KERNEL);
+  size_t num_deps = 0;
+  ASSERT_EQ(cuGraphNodeGetDependencies(kernel_node, nullptr, nullptr,
+                                       &num_deps),
+            CUDA_SUCCESS);
+  EXPECT_EQ(num_deps, 1u);
+  size_t num_dependents = 0;
+  ASSERT_EQ(cuGraphNodeGetDependentNodes(kernel_node, nullptr, nullptr,
+                                         &num_dependents),
+            CUDA_SUCCESS);
+  EXPECT_EQ(num_dependents, 1u);
+
+  // Clone + find-in-clone.
+  CUgraph clone = nullptr;
+  ASSERT_EQ(cuGraphClone(&clone, graph), CUDA_SUCCESS);
+  CUgraphNode cloned_kernel = nullptr;
+  ASSERT_EQ(cuGraphNodeFindInClone(&cloned_kernel, kernel_node, clone),
+            CUDA_SUCCESS);
+  EXPECT_NE(cloned_kernel, nullptr);
+  EXPECT_NE(cloned_kernel, kernel_node);
+  ASSERT_EQ(cuGraphDestroy(clone), CUDA_SUCCESS);
+
+  CUgraphExec exec = nullptr;
+  ASSERT_EQ(cuGraphInstantiateWithFlags(&exec, graph, 0), CUDA_SUCCESS);
+  ASSERT_NE(exec, nullptr);
+  cuuint64_t exec_flags = 99;
+  ASSERT_EQ(cuGraphExecGetFlags(exec, &exec_flags), CUDA_SUCCESS);
+  EXPECT_EQ(exec_flags, 0u);
+  ASSERT_EQ(cuGraphUpload(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphLaunch(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(g_host_calls, 3);
+  std::vector<int> values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], i + 10);
+
+  // Exec kernel-node update: delta 10 -> 100, then disable the node.
+  delta = 100;
+  ASSERT_EQ(cuGraphExecKernelNodeSetParams(exec, kernel_node,
+                                           &kernel_params),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphLaunch(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], i + 100);
+
+  unsigned int enabled = 0;
+  ASSERT_EQ(cuGraphNodeGetEnabled(exec, kernel_node, &enabled),
+            CUDA_SUCCESS);
+  EXPECT_EQ(enabled, 1u);
+  ASSERT_EQ(cuGraphNodeSetEnabled(exec, kernel_node, 0), CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphLaunch(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], i);
+  ASSERT_EQ(cuGraphNodeSetEnabled(exec, kernel_node, 1), CUDA_SUCCESS);
+
+  // Whole-graph exec update from the (edited) template: change the
+  // template kernel delta to 7 and update.
+  delta = 7;
+  ASSERT_EQ(cuGraphKernelNodeSetParams(kernel_node, &kernel_params),
+            CUDA_SUCCESS);
+  CUgraphExecUpdateResultInfo update_info{};
+  ASSERT_EQ(cuGraphExecUpdate(exec, graph, &update_info), CUDA_SUCCESS);
+  EXPECT_EQ(update_info.result, CU_GRAPH_EXEC_UPDATE_SUCCESS);
+  ASSERT_EQ(cuGraphLaunch(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], i + 7);
+
+  EXPECT_EQ(cuGraphExecDestroy(exec), CUDA_SUCCESS);
+  EXPECT_EQ(cuGraphDestroy(graph), CUDA_SUCCESS);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  (void)host_out;
+}
+
+TEST(CudaGraphs, DriverCaptureEventNodesAndRuntimeInterop) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(1);
+  CUstream drv_stream = reinterpret_cast<CUstream>(stream);
+
+  CUstreamCaptureStatus status = CU_STREAM_CAPTURE_STATUS_NONE;
+  ASSERT_EQ(cuStreamIsCapturing(drv_stream, &status), CUDA_SUCCESS);
+  EXPECT_EQ(status, CU_STREAM_CAPTURE_STATUS_NONE);
+
+  ASSERT_EQ(cuStreamBeginCapture(drv_stream, CU_STREAM_CAPTURE_MODE_GLOBAL),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuStreamIsCapturing(drv_stream, &status), CUDA_SUCCESS);
+  EXPECT_EQ(status, CU_STREAM_CAPTURE_STATUS_ACTIVE);
+  cuuint64_t capture_id = 0;
+  CUgraph capturing_graph = nullptr;
+  const CUgraphNode *capture_deps = nullptr;
+  const CUgraphEdgeData *capture_edges = nullptr;
+  size_t num_capture_deps = 0;
+  ASSERT_EQ(cuStreamGetCaptureInfo(drv_stream, &status, &capture_id,
+                                   &capturing_graph, &capture_deps,
+                                   &capture_edges, &num_capture_deps),
+            CUDA_SUCCESS);
+  EXPECT_NE(capture_id, 0u);
+  EXPECT_NE(capturing_graph, nullptr);
+
+  add_kernel<<<1, kN, 0, stream>>>(device.ptr, 4, kN);
+  CUgraph graph = nullptr;
+  ASSERT_EQ(cuStreamEndCapture(drv_stream, &graph), CUDA_SUCCESS);
+  ASSERT_NE(graph, nullptr);
+  EXPECT_EQ(graph, capturing_graph);
+
+  // Event record/wait nodes added through the driver API, with
+  // get/set round-trips.
+  cudaEvent_t event_a, event_b;
+  ASSERT_EQ(cudaEventCreate(&event_a), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&event_b), cudaSuccess);
+  size_t num_nodes = 0;
+  ASSERT_EQ(cuGraphGetNodes(graph, nullptr, &num_nodes), CUDA_SUCCESS);
+  ASSERT_EQ(num_nodes, 1u);
+  CUgraphNode kernel_node = nullptr;
+  size_t one = 1;
+  ASSERT_EQ(cuGraphGetNodes(graph, &kernel_node, &one), CUDA_SUCCESS);
+  CUgraphNode record_node = nullptr;
+  ASSERT_EQ(cuGraphAddEventRecordNode(
+                &record_node, graph, &kernel_node, 1,
+                reinterpret_cast<CUevent>(event_a)),
+            CUDA_SUCCESS);
+  CUevent event_out = nullptr;
+  ASSERT_EQ(cuGraphEventRecordNodeGetEvent(record_node, &event_out),
+            CUDA_SUCCESS);
+  EXPECT_EQ(event_out, reinterpret_cast<CUevent>(event_a));
+  ASSERT_EQ(cuGraphEventRecordNodeSetEvent(
+                record_node, reinterpret_cast<CUevent>(event_b)),
+            CUDA_SUCCESS);
+  CUgraphNode wait_node = nullptr;
+  ASSERT_EQ(cuGraphAddEventWaitNode(&wait_node, graph, &record_node, 1,
+                                    reinterpret_cast<CUevent>(event_b)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphEventWaitNodeGetEvent(wait_node, &event_out),
+            CUDA_SUCCESS);
+  EXPECT_EQ(event_out, reinterpret_cast<CUevent>(event_b));
+
+  // Instantiate the driver-built graph through the runtime API and
+  // launch it through the driver API: same object, both spellings.
+  cudaGraphExec_t rt_exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(
+                &rt_exec, reinterpret_cast<cudaGraph_t>(graph), 0),
+            cudaSuccess);
+  ASSERT_EQ(cuGraphLaunch(reinterpret_cast<CUgraphExec>(rt_exec),
+                          drv_stream),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<int> values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], 5);
+
+  EXPECT_EQ(cuGraphExecDestroy(reinterpret_cast<CUgraphExec>(rt_exec)),
+            CUDA_SUCCESS);
+  EXPECT_EQ(cuGraphDestroy(graph), CUDA_SUCCESS);
+  EXPECT_EQ(cudaEventDestroy(event_a), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(event_b), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, DriverFailClosedUserObjectsAndConditional) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(2);
+
+  CUgraph graph = nullptr;
+  ASSERT_EQ(cuGraphCreate(&graph, 0), CUDA_SUCCESS);
+
+  // Unmodelled node kinds fail closed by name, never abort/succeed.
+  CUgraphNode node = nullptr;
+  CUDA_EXT_SEM_SIGNAL_NODE_PARAMS sem_params{};
+  EXPECT_EQ(cuGraphAddExternalSemaphoresSignalNode(&node, graph, nullptr, 0,
+                                                   &sem_params),
+            CUDA_ERROR_NOT_SUPPORTED);
+  CUDA_MEM_ALLOC_NODE_PARAMS alloc_params{};
+  EXPECT_EQ(cuGraphAddMemAllocNode(&node, graph, nullptr, 0, &alloc_params),
+            CUDA_ERROR_NOT_SUPPORTED);
+  EXPECT_EQ(cuGraphAddMemFreeNode(&node, graph, nullptr, 0,
+                                  reinterpret_cast<CUdeviceptr>(device.ptr)),
+            CUDA_ERROR_NOT_SUPPORTED);
+  CUDA_BATCH_MEM_OP_NODE_PARAMS batch_params{};
+  EXPECT_EQ(cuGraphAddBatchMemOpNode(&node, graph, nullptr, 0, &batch_params),
+            CUDA_ERROR_NOT_SUPPORTED);
+  // The graph is unchanged by the rejected additions.
+  size_t num_nodes = 99;
+  ASSERT_EQ(cuGraphGetNodes(graph, nullptr, &num_nodes), CUDA_SUCCESS);
+  EXPECT_EQ(num_nodes, 0u);
+
+  // Non-default dependency ports fail closed.
+  CUgraphNode empty_a = nullptr, empty_b = nullptr;
+  ASSERT_EQ(cuGraphAddEmptyNode(&empty_a, graph, nullptr, 0), CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphAddEmptyNode(&empty_b, graph, nullptr, 0), CUDA_SUCCESS);
+  CUgraphEdgeData edge{};
+  edge.from_port = 1;  // programmatic-completion port
+  EXPECT_EQ(cuGraphAddDependencies(graph, &empty_a, &empty_b, &edge, 1),
+            CUDA_ERROR_NOT_SUPPORTED);
+  ASSERT_EQ(cuGraphAddDependencies(graph, &empty_a, &empty_b, nullptr, 1),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphRemoveDependencies(graph, &empty_a, &empty_b, nullptr, 1),
+            CUDA_SUCCESS);
+
+  // User object: destroy callback fires when the graph's reference
+  // and the creator's reference are both released.
+  g_host_calls = 0;
+  int user_value = 11;
+  CUuserObject object = nullptr;
+  ASSERT_EQ(cuUserObjectCreate(&object, &user_value, host_fn, 1, 0),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cuGraphRetainUserObject(graph, object, 1, 0), CUDA_SUCCESS);
+  ASSERT_EQ(cuUserObjectRelease(object, 1), CUDA_SUCCESS);
+  EXPECT_EQ(g_host_calls, 0);  // graph still holds a reference
+  ASSERT_EQ(cuGraphReleaseUserObject(graph, object, 1), CUDA_SUCCESS);
+  EXPECT_EQ(g_host_calls, 11);
+
+  // Conditional IF node with a default-true handle, populated and
+  // launched entirely through the driver API.
+  CUgraphConditionalHandle handle = 0;
+  ASSERT_EQ(cuGraphConditionalHandleCreate(&handle, graph, nullptr, 1,
+                                           CU_GRAPH_COND_ASSIGN_DEFAULT),
+            CUDA_SUCCESS);
+  CUgraphNodeParams cond_params{};
+  cond_params.type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
+  cond_params.conditional.handle = handle;
+  cond_params.conditional.type = CU_GRAPH_COND_TYPE_IF;
+  cond_params.conditional.size = 1;
+  CUgraphNode cond_node = nullptr;
+  ASSERT_EQ(cuGraphAddNode(&cond_node, graph, &empty_b, 1, &cond_params),
+            CUDA_SUCCESS);
+  ASSERT_NE(cond_params.conditional.phGraph_out, nullptr);
+  CUgraph body = cond_params.conditional.phGraph_out[0];
+  ASSERT_NE(body, nullptr);
+  int delta = 6;
+  int n = kN;
+  void *kernel_args[] = {&device.ptr, &delta, &n};
+  CUDA_KERNEL_NODE_PARAMS kernel_params{};
+  kernel_params.func =
+      reinterpret_cast<CUfunction>(reinterpret_cast<void *>(add_kernel));
+  kernel_params.gridDimX = 1;
+  kernel_params.gridDimY = 1;
+  kernel_params.gridDimZ = 1;
+  kernel_params.blockDimX = kN;
+  kernel_params.blockDimY = 1;
+  kernel_params.blockDimZ = 1;
+  kernel_params.kernelParams = kernel_args;
+  CUgraphNode body_kernel = nullptr;
+  ASSERT_EQ(cuGraphAddKernelNode(&body_kernel, body, nullptr, 0,
+                                 &kernel_params),
+            CUDA_SUCCESS);
+
+  CUgraphExec exec = nullptr;
+  CUDA_GRAPH_INSTANTIATE_PARAMS instantiate_params{};
+  ASSERT_EQ(cuGraphInstantiateWithParams(&exec, graph, &instantiate_params),
+            CUDA_SUCCESS);
+  EXPECT_EQ(instantiate_params.result_out, CUDA_GRAPH_INSTANTIATE_SUCCESS);
+  ASSERT_EQ(cuGraphLaunch(exec, reinterpret_cast<CUstream>(stream)),
+            CUDA_SUCCESS);
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<int> values = device.read();
+  for (int i = 0; i < kN; i++) EXPECT_EQ(values[i], 8);
+
+  // Graph memory attributes / trim.
+  cuuint64_t graph_mem = 123;
+  ASSERT_EQ(cuDeviceGetGraphMemAttribute(
+                0, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT, &graph_mem),
+            CUDA_SUCCESS);
+  EXPECT_EQ(graph_mem, 0u);
+  ASSERT_EQ(cuDeviceGraphMemTrim(0), CUDA_SUCCESS);
+  EXPECT_EQ(cuDeviceGraphMemTrim(7), CUDA_ERROR_INVALID_DEVICE);
+
+  EXPECT_EQ(cuGraphExecDestroy(exec), CUDA_SUCCESS);
+  EXPECT_EQ(cuGraphDestroy(graph), CUDA_SUCCESS);
+  EXPECT_EQ(cuGraphDestroy(graph), CUDA_ERROR_INVALID_VALUE);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
