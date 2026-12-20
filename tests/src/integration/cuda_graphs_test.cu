@@ -1208,7 +1208,7 @@ TEST(CudaGraphs, DriverCaptureEventNodesAndRuntimeInterop) {
   const CUgraphNode *capture_deps = nullptr;
   const CUgraphEdgeData *capture_edges = nullptr;
   size_t num_capture_deps = 0;
-  ASSERT_EQ(cuStreamGetCaptureInfo(drv_stream, &status, &capture_id,
+  ASSERT_EQ(cuStreamGetCaptureInfo_v3(drv_stream, &status, &capture_id,
                                    &capturing_graph, &capture_deps,
                                    &capture_edges, &num_capture_deps),
             CUDA_SUCCESS);
