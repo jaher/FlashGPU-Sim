@@ -92,7 +92,14 @@ for offline Triton capture and omits Nsight Compute. Source and test binaries
 are supplied by the mounted checkout.
 
 The [PR workflow](../.github/workflows/pr-tests.yml) selects the prebuilt image
-by immutable digest.
+by immutable digest. If that pinned image is unavailable or stale for your
+checkout (for example it predates a toolchain the tests now need), build the
+equivalent image locally from `Dockerfile.ci` as below and run the suite in
+it instead — this is the same workaround the workflow's CUDA 13.3 job uses,
+building `Dockerfile.ci` and then `Dockerfile.ci-sass` on top of it. Run
+test suites serially (one suite at a time, low build parallelism such as
+`CI_BUILD_JOBS=2`, and a container memory cap) to avoid out-of-memory kills
+during parallel builds.
 
 Build and smoke-test the equivalent environment locally:
 

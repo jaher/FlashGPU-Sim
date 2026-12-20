@@ -26,11 +26,13 @@ architectures and AI workloads, built upon GPGPU-Sim.
 
 | Area | Supported capabilities |
 | --- | --- |
-| Architectures | Hopper: [`SM90_H100`](configs/SM90_H100/gpgpusim.config), [`SM90_H200`](configs/SM90_H200/gpgpusim.config); Blackwell: [`SM100_B200`](configs/SM100_B200/gpgpusim.config), [`SM120_RTX5090`](configs/SM120_RTX5090/gpgpusim.config) |
+| Architectures | Hopper: [`SM90_H100`](configs/SM90_H100/gpgpusim.config), [`SM90_H200`](configs/SM90_H200/gpgpusim.config); Blackwell: [`SM100_B200`](configs/SM100_B200/gpgpusim.config), [`SM120_RTX5090`](configs/SM120_RTX5090/gpgpusim.config); Blackwell Ultra: [`SM103_B300`](configs/SM103_B300/gpgpusim.config) (`sm_103a`, see the [B300 model notes](configs/SM103_B300/README.md)) |
 | GPU features | TMA, TMEM, DSM, `tcgen05`, `mbarrier`, `mma`, `wgmma`, `ldmatrix`/`stmatrix`, etc. |
 | Workload tooling | [TritonTrace](tools/README.md) kernel capture and standalone replay ([examples and validation](tests/dsl/triton/README.md)) |
 | Simulation | Execution-driven functional simulation and cycle-level timing simulation |
 | Parallelism | OpenMP-based multi-threaded SM simulation |
+
+The B300 (`sm_103a`) model carries the Blackwell Ultra deltas over B200: FP4 `tcgen05.mma` at K=96 with `.block16`/`.block32` scale vectors, `tcgen05.ld.red`, the 96B TMA swizzle, three-input `min`/`max` (`.f32` only), doubled SFU `ex2` throughput, and collapsed FP64 throughput; `tcgen05.mma .kind::i8` and `.scale_vec::1X/2X/4X` are not legal on `sm_103a` and fail closed. Unsupported instruction forms fail closed by name rather than executing silently.
 
 DSM is currently enabled only in `SM90_H200` and its derived `SM90_H200_SXM`. Derived product configs (H200 SXM, H100 NVL/PCIe, GB200) are listed in the [configuration guide](configs/README.md). DSM support for other presets and H200 timing calibration for general workloads are under development.
 
