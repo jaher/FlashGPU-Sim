@@ -14656,3 +14656,4 @@ CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 #include "cuda_graph_stream_graphics_remainder.inc"
 #include "cuda_coop_multidevice.inc"
 #include "cuda_logs.inc"
+#include "cu_coredump.inc"
