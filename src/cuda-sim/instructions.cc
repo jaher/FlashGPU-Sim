@@ -112,8 +112,27 @@ static void reject_unsupported_atom_red(const ptx_instruction *pI,
        pI->get_atomic() == ATOMIC_MAX);
   if (pI->get_vector() != 0 && !v2_f32_rmw)
     reason = "vector form is not supported (only .v2.f32 add/min/max)";
-  else if (is_red && ptx_has_option(pI, ASYNC_OPTION))
-    reason = "red.async is not supported";
+  else if (is_red && ptx_has_option(pI, ASYNC_OPTION) &&
+           !(ptx_has_option(pI, RELAXED_OPTION) &&
+             ptx_has_option(pI, CLUSTER_OPTION) &&
+             ptx_has_option(pI, SHARED_CLUSTER_OPTION) &&
+             ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES) &&
+             pI->get_num_operands() == 3 &&
+             (pI->get_atomic() == ATOMIC_ADD ||
+              pI->get_atomic() == ATOMIC_MIN ||
+              pI->get_atomic() == ATOMIC_MAX ||
+              pI->get_atomic() == ATOMIC_AND ||
+              pI->get_atomic() == ATOMIC_OR ||
+              pI->get_atomic() == ATOMIC_XOR ||
+              pI->get_atomic() == ATOMIC_INC ||
+              pI->get_atomic() == ATOMIC_DEC) &&
+             (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+              pI->get_type() == B32_TYPE || pI->get_type() == U64_TYPE ||
+              pI->get_type() == S64_TYPE || pI->get_type() == B64_TYPE)))
+    reason =
+        "red.async requires .relaxed.cluster.shared::cluster."
+        "mbarrier::complete_tx::bytes with an integer operation/type and "
+        "an mbarrier operand";
   else if (is_red && ptx_has_option(pI, ACQUIRE_OPTION))
     reason = "red.acquire is not a valid PTX red ordering";
   else if (is_red && (pI->get_atomic() == ATOMIC_CAS ||
@@ -131,7 +150,8 @@ static void reject_unsupported_atom_red(const ptx_instruction *pI,
 
 static bool dsm_note_fabric(ptx_thread_info *thread, const ptx_instruction *pI,
                             flash_gpgpu_sim::dsm_op_kind kind, const void *bytes,
-                            size_t nbytes) {
+                            size_t nbytes,
+                            bool fabric_performs_rmw = true) {
   auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
   if (!thread->m_dsm_remote || !flash_gpgpu_sim::dsm_fabric_enabled(core))
     return false;
@@ -150,6 +170,7 @@ static bool dsm_note_fabric(ptx_thread_info *thread, const ptx_instruction *pI,
   const unsigned warp_size =
       core->get_config() ? core->get_config()->warp_size : 32;
   op.lane = warp_size ? thread->get_hw_tid() % warp_size : 0;
+  op.fabric_performs_rmw = fabric_performs_rmw;
   core->dsm_note_lane_op(std::move(op));
   return true;
 }
@@ -471,6 +492,37 @@ static inline uint16_t bf16_arith_result(float value, bool sat,
       value = 1.0f;
   }
   return bf16_bits_from_f32(value, rounding_mode);
+}
+
+
+// Packed bf16x2 arithmetic: each 16-bit lane is converted exactly to
+// f32, operated on independently, and rounded back to bf16.  The fused
+// form keeps the product unrounded in f32 before the addend is applied;
+// bf16 operands make that product exact in f32.
+enum class bf16x2_op { add, sub, mul, fma };
+static inline uint32_t bf16x2_arith(uint32_t a, uint32_t b, uint32_t c,
+                                    bf16x2_op op, bool sat,
+                                    unsigned rounding_mode) {
+  uint32_t result = 0;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const float x = f32_from_bf16_bits(
+        static_cast<uint16_t>(a >> (16 * lane)));
+    const float y = f32_from_bf16_bits(
+        static_cast<uint16_t>(b >> (16 * lane)));
+    const float z = f32_from_bf16_bits(
+        static_cast<uint16_t>(c >> (16 * lane)));
+    float r = 0.0f;
+    switch (op) {
+      case bf16x2_op::add: r = x + y; break;
+      case bf16x2_op::sub: r = x - y; break;
+      case bf16x2_op::mul: r = x * y; break;
+      case bf16x2_op::fma: r = std::fma(x, y, z); break;
+    }
+    result |= static_cast<uint32_t>(
+                  bf16_arith_result(r, sat, rounding_mode))
+              << (16 * lane);
+  }
+  return result;
 }
 
 void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
@@ -1464,6 +1516,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
                              ftz, pI->saturation_mode() != 0, rounding_mode);
       break;
     }
+    case BF16X2_TYPE:
+      data.u64 = 0;
+      data.u32 = bf16x2_arith(src1_data.u32, src2_data.u32, 0,
+                              bf16x2_op::add,
+                              pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F32X2_TYPE: {
       // packed dual-f32: lo=bits[31:0], hi=bits[63:32]
       uint32_t s1lo = (uint32_t)(src1_data.u64 & 0xFFFFFFFFu);
@@ -2079,6 +2137,20 @@ void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
   // (i.e. copy src1_data to dst)
   if (data_ready) {
     mem->write(effective_address, size / 8, &op_result.s64, thread, pI);
+    if (is_red && ptx_has_option(pI, ASYNC_OPTION)) {
+      // The reduction is visible before the mbarrier transaction
+      // completes; byte count is the reduction type size.
+      const operand_info &mbar = pI->src2();
+      uint64_t raw =
+          thread->get_operand_value(mbar, mbar, U64_TYPE, thread, 1).u64;
+      unsigned owner = 0;
+      addr_t off = 0;
+      if (!((raw >> 32) != 0 &&
+            flash_gpgpu_sim::decode_shared_generic(raw, &owner, &off)))
+        raw = static_cast<uint32_t>(raw);
+      flash_gpgpu_sim::complete_tx_for_red_async(
+          thread, raw, static_cast<uint32_t>(size / 8));
+    }
   } else {
     printf("Execution error: data_ready not set\n");
     assert(0);
@@ -5867,6 +5939,32 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       d.u64 = bf16_arith_result(r, pI->saturation_mode() != 0, rounding_mode);
       break;
     }
+    case BF16X2_TYPE: {
+      assert(use_carry == false);
+      d.u64 = 0;
+      if (pI->get_opcode() == FMA_OP) {
+        d.u32 = bf16x2_arith(a.u32, b.u32, c.u32, bf16x2_op::fma,
+                              pI->saturation_mode() != 0, rounding_mode);
+      } else {
+        // Unfused packed multiply-add, lane by lane, for completeness
+        // if a future PTX form reaches mad_def.
+        uint32_t result = 0;
+        for (unsigned lane = 0; lane < 2; ++lane) {
+          const float fa = f32_from_bf16_bits(
+              static_cast<uint16_t>(a.u32 >> (16 * lane)));
+          const float fb = f32_from_bf16_bits(
+              static_cast<uint16_t>(b.u32 >> (16 * lane)));
+          const float fc = f32_from_bf16_bits(
+              static_cast<uint16_t>(c.u32 >> (16 * lane)));
+          result |= static_cast<uint32_t>(bf16_arith_result(
+                        fa * fb + fc, pI->saturation_mode() != 0,
+                        rounding_mode))
+                    << (16 * lane);
+        }
+        d.u32 = result;
+      }
+      break;
+    }
     case F32_TYPE: {
       assert(use_carry == false);
       int orig_rm = fegetround();
@@ -6827,6 +6925,11 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
               f32_from_bf16_bits(static_cast<uint16_t>(b.u64)),
           pI->saturation_mode() != 0, rounding_mode);
       break;
+    case BF16X2_TYPE:
+      d.u64 = 0;
+      d.u32 = bf16x2_arith(a.u32, b.u32, 0, bf16x2_op::mul,
+                            pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F32_TYPE: {
       int orig_rm = fegetround();
       switch (rounding_mode) {
@@ -7268,20 +7371,22 @@ void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   assert(space == global_space || space == shared_space);
 
   if (thread->m_dsm_remote) {
-    char message[256];
-    snprintf(message, sizeof(message),
-             "GPGPU-Sim PTX: ERROR (%s:%u) red to a peer CTA shared window "
-             "is not supported\n",
-             pI->source_file(), pI->source_line());
-    fprintf(stderr, "%s", message);
-    fflush(stderr);
-    fflush(stdout);
-    if (!flash_gpgpu_sim::observe_cluster_fatal(message)) abort();
-    thread->m_last_effective_address = effective_address;
-    thread->m_last_memory_space = space;
-    thread->m_last_dram_callback.function = NULL;
-    thread->m_last_dram_callback.instruction = NULL;
-    return;
+    auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+    if (!flash_gpgpu_sim::dsm_fabric_enabled(core)) {
+      flash_gpgpu_sim::abort_dsm_disabled("red", thread->get_hw_sid(),
+                                          effective_address);
+    }
+    thread->m_dsm_offset = effective_address;
+    // Timing-only identity fabric op: red_callback performs the actual
+    // RMW (all ops/types, incl. red.async mbarrier completion) on the
+    // owner CTA window resolved by decode_space, so the callback must
+    // not be suppressed as it is for fabric atom.add.
+    size_t red_size;
+    int red_t;
+    type_info_key::type_decode(i_type, red_size, red_t);
+    const uint64_t zero = 0;
+    dsm_note_fabric(thread, pI, flash_gpgpu_sim::dsm_op_kind::atom_add,
+                    &zero, red_size / 8, false);
   }
 
   thread->m_last_effective_address = effective_address;
@@ -8735,6 +8840,13 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           pI->saturation_mode() != 0, rounding_mode);
       break;
     }
+    case BF16X2_TYPE:
+      data.u64 = 0;
+      data.u32 = bf16x2_arith(src1_data.u32, src2_data.u32, 0,
+                              bf16x2_op::sub,
+                              pI->saturation_mode() != 0,
+                              pI->rounding_mode());
+      break;
     case F32X2_TYPE: {
       uint32_t s1lo = static_cast<uint32_t>(src1_data.u64 & 0xFFFFFFFFu);
       uint32_t s1hi = static_cast<uint32_t>(src1_data.u64 >> 32);

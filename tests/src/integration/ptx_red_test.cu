@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstring>
 
+#include "common/cluster_launch.h"
+#include "common/gpgpusim_config_topology.h"
+
 namespace {
 
 // red is the no-return form of atom: atomicAdd with an ignored result
@@ -484,4 +487,137 @@ TEST(PtxRedTest, GlobalHalfAddNoftz) {
   EXPECT_EQ(result[2], 0x4c404c40u);
   EXPECT_EQ(result[3], 0x41884188u);
   EXPECT_EQ(cudaFree(device), cudaSuccess);
+}
+
+
+namespace {
+// Cluster red / red.async: rank 0 reduces into rank 1 shared memory
+// (plain add/min/and plus red.async add completing rank 1's mbarrier
+// with exactly the 4-byte transaction count); rank 1 waits on the
+// mbarrier phase and reads the reduced values. The issuer's local
+// shared slots must keep their sentinel.
+__global__ void redClusterRemoteKernel(uint32_t *out, volatile int *ready) {
+  __shared__ uint32_t value[4];
+  __shared__ unsigned long long bar;
+  const int rank = blockIdx.x;
+  if (threadIdx.x != 0) return;
+  if (rank == 1) {
+    value[0] = 10; value[1] = 100; value[2] = 0xffu; value[3] = 7;
+    uint32_t bar_addr =
+        static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar_addr)
+                 : "memory");
+    asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], 4;" ::"r"(bar_addr)
+                 : "memory");
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(bar_addr)
+                 : "memory");
+    ready[0] = 1;
+    __threadfence_system();
+    asm volatile(
+        "{\n.reg .pred P1;\nLAB_RED_ASYNC_WAIT:\n"
+        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], 0;\n"
+        "@!P1 bra.uni LAB_RED_ASYNC_WAIT;\n}\n" ::"r"(bar_addr)
+        : "memory");
+    out[1] = value[0];
+    out[2] = value[1];
+    out[3] = value[2];
+    out[4] = value[3];
+    ready[1] = 1;
+    __threadfence_system();
+  } else {
+    value[0] = 0x11111111u;
+    while (ready[0] == 0) {
+    }
+    auto remote_addr = [&](uint32_t *local) {
+      uint32_t local_addr =
+          static_cast<uint32_t>(__cvta_generic_to_shared(local));
+      uint32_t remote = 0;
+      asm volatile("mapa.shared::cluster.u32 %0, %1, 1;"
+                   : "=r"(remote) : "r"(local_addr));
+      return remote;
+    };
+    asm volatile(
+        "red.relaxed.cluster.shared::cluster.add.u32 [%0], %1;"
+        ::"r"(remote_addr(&value[0])), "r"(5u) : "memory");
+    asm volatile(
+        "red.relaxed.cluster.shared::cluster.min.u32 [%0], %1;"
+        ::"r"(remote_addr(&value[1])), "r"(12u) : "memory");
+    asm volatile(
+        "red.relaxed.cluster.shared::cluster.and.b32 [%0], %1;"
+        ::"r"(remote_addr(&value[2])), "r"(0xf0u) : "memory");
+    uint32_t remote_bar = 0;
+    {
+      uint32_t local_bar =
+          static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
+      asm volatile("mapa.shared::cluster.u32 %0, %1, 1;"
+                   : "=r"(remote_bar) : "r"(local_bar));
+    }
+    asm volatile(
+        "red.async.relaxed.cluster.shared::cluster."
+        "mbarrier::complete_tx::bytes.add.u32 [%0], %1, [%2];"
+        ::"r"(remote_addr(&value[3])), "r"(35u), "r"(remote_bar)
+        : "memory");
+    out[0] = value[0];
+    while (ready[1] == 0) {
+    }
+  }
+}
+
+// Local red.async: same completion semantics with local target/mbarrier.
+__global__ void redAsyncLocalKernel(uint32_t *out) {
+  __shared__ uint32_t value;
+  __shared__ unsigned long long bar;
+  if (threadIdx.x != 0) return;
+  value = 3;
+  uint32_t value_addr =
+      static_cast<uint32_t>(__cvta_generic_to_shared(&value));
+  uint32_t bar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar_addr)
+               : "memory");
+  asm volatile("mbarrier.expect_tx.shared::cta.b64 [%0], 4;" ::"r"(bar_addr)
+               : "memory");
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(bar_addr)
+               : "memory");
+  asm volatile(
+      "red.async.relaxed.cluster.shared::cluster."
+      "mbarrier::complete_tx::bytes.add.u32 [%0], %1, [%2];"
+      ::"r"(value_addr), "r"(7u), "r"(bar_addr) : "memory");
+  asm volatile(
+      "{\n.reg .pred P1;\nLAB_RED_ASYNC_LOCAL_WAIT:\n"
+      "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], 0;\n"
+      "@!P1 bra.uni LAB_RED_ASYNC_LOCAL_WAIT;\n}\n" ::"r"(bar_addr)
+      : "memory");
+  out[0] = value;
+}
+}  // namespace
+
+TEST(PtxRedTest, ClusterRemoteRedAndRedAsync) {
+  SKIP_IF_N_CORES_PER_CLUSTER_LT(2);
+  uint32_t *d_out = nullptr;
+  int *d_ready = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_out, 5 * sizeof(uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_ready, 2 * sizeof(int)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_out, 0, 5 * sizeof(uint32_t)), cudaSuccess);
+  ASSERT_EQ(cudaMemset(d_ready, 0, 2 * sizeof(int)), cudaSuccess);
+  dim3 grid(2), block(32), cluster(2, 1, 1);
+  void *args[] = {&d_out, &d_ready};
+  ASSERT_EQ(flash_test::launch_kernel_with_cluster(
+                (const void *)redClusterRemoteKernel, grid, block, cluster,
+                args),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  uint32_t h[5] = {};
+  ASSERT_EQ(cudaMemcpy(h, d_out, sizeof(h), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  cudaFree(d_out);
+  cudaFree(d_ready);
+  EXPECT_EQ(h[0], 0x11111111u) << "issuer local smem mutated";
+  EXPECT_EQ(h[1], 15u);
+  EXPECT_EQ(h[2], 12u);
+  EXPECT_EQ(h[3], 0xf0u);
+  EXPECT_EQ(h[4], 42u);
+}
+
+TEST(PtxRedTest, RedAsyncLocal) {
+  EXPECT_EQ(runSharedKernel(redAsyncLocalKernel, 32), 10u);
 }
