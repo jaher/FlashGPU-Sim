@@ -7,9 +7,9 @@
 // registry so callers get consistent errors.  Async-notification
 // callbacks are registered and unregistered in a registry (no device
 // events exist to fire them).  Stream attribute copy and capture
-// info report the not-capturing state.  Graph symbol memcpy nodes
-// require the graph engine; without it they fail closed by name
-// rather than silently dropping the copy.
+// info is provided by the graph engine (cuda_graph.inc), which also
+// implements graph symbol memcpy nodes and the fail-closed
+// external-semaphore / memory alloc/free nodes.
 
 #include <cstdio>
 #include <map>
@@ -173,105 +173,5 @@ __host__ cudaError_t CUDARTAPI cudaStreamCopyAttributes(cudaStream_t dst,
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo(
-    cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
-    unsigned long long *id_out, cudaGraph_t *graph_out,
-    const cudaGraphNode_t **dependencies_out,
-    const cudaGraphEdgeData **edgeData_out, size_t *numDependencies_out) {
-  (void)stream;
-  if (captureStatus_out == NULL)
-    return g_last_cudaError = cudaErrorInvalidValue;
-  *captureStatus_out = cudaStreamCaptureStatusNone;
-  if (id_out) *id_out = 0;
-  if (graph_out) *graph_out = NULL;
-  if (dependencies_out) *dependencies_out = NULL;
-  if (edgeData_out) *edgeData_out = NULL;
-  if (numDependencies_out) *numDependencies_out = 0;
-  return g_last_cudaError = cudaSuccess;
-}
-
-// ------------------------------------------------------------------
-// Graph symbol memcpy nodes (fail closed without the graph engine)
-// ------------------------------------------------------------------
-
-#define GRAPH_SYMBOL_UNSUPPORTED(Name, Signature)                          \
-  __host__ cudaError_t CUDARTAPI Name Signature {                          \
-    return gfx_fail(kGfxNotSupported,                                      \
-                    #Name " is not supported without the CUDA graph "     \
-                          "engine");                                       \
-  }
-
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphAddMemcpyNodeFromSymbol,
-                         (cudaGraphNode_t *, cudaGraph_t,
-                          const cudaGraphNode_t *, size_t, void *,
-                          const void *, size_t, size_t,
-                          enum cudaMemcpyKind))
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphAddMemcpyNodeToSymbol,
-                         (cudaGraphNode_t *, cudaGraph_t,
-                          const cudaGraphNode_t *, size_t, const void *,
-                          const void *, size_t, size_t,
-                          enum cudaMemcpyKind))
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphMemcpyNodeSetParamsFromSymbol,
-                         (cudaGraphNode_t, void *, const void *, size_t,
-                          size_t, enum cudaMemcpyKind))
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphMemcpyNodeSetParamsToSymbol,
-                         (cudaGraphNode_t, const void *, const void *,
-                          size_t, size_t, enum cudaMemcpyKind))
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphExecMemcpyNodeSetParamsFromSymbol,
-                         (cudaGraphExec_t, cudaGraphNode_t, void *,
-                          const void *, size_t, size_t,
-                          enum cudaMemcpyKind))
-GRAPH_SYMBOL_UNSUPPORTED(cudaGraphExecMemcpyNodeSetParamsToSymbol,
-                         (cudaGraphExec_t, cudaGraphNode_t, const void *,
-                          const void *, size_t, size_t,
-                          enum cudaMemcpyKind))
-#undef GRAPH_SYMBOL_UNSUPPORTED
-
-// External-semaphore and graph memory alloc/free nodes likewise fail
-// closed by name where the graph engine is absent.
-#define GRAPH_NODE_UNSUPPORTED(Name, Signature)                            \
-  __host__ cudaError_t CUDARTAPI Name Signature {                          \
-    return gfx_fail(kGfxNotSupported,                                      \
-                    #Name " is not supported without the CUDA graph "     \
-                          "engine");                                       \
-  }
-GRAPH_NODE_UNSUPPORTED(cudaGraphAddExternalSemaphoresSignalNode,
-                       (cudaGraphNode_t *, cudaGraph_t,
-                        const cudaGraphNode_t *, size_t,
-                        const struct cudaExternalSemaphoreSignalNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphAddExternalSemaphoresWaitNode,
-                       (cudaGraphNode_t *, cudaGraph_t,
-                        const cudaGraphNode_t *, size_t,
-                        const struct cudaExternalSemaphoreWaitNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExternalSemaphoresSignalNodeGetParams,
-                       (cudaGraphNode_t,
-                        struct cudaExternalSemaphoreSignalNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExternalSemaphoresSignalNodeSetParams,
-                       (cudaGraphNode_t,
-                        const struct cudaExternalSemaphoreSignalNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExternalSemaphoresWaitNodeGetParams,
-                       (cudaGraphNode_t,
-                        struct cudaExternalSemaphoreWaitNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExternalSemaphoresWaitNodeSetParams,
-                       (cudaGraphNode_t,
-                        const struct cudaExternalSemaphoreWaitNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExecExternalSemaphoresSignalNodeSetParams,
-                       (cudaGraphExec_t, cudaGraphNode_t,
-                        const struct cudaExternalSemaphoreSignalNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphExecExternalSemaphoresWaitNodeSetParams,
-                       (cudaGraphExec_t, cudaGraphNode_t,
-                        const struct cudaExternalSemaphoreWaitNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphAddMemAllocNode,
-                       (cudaGraphNode_t *, cudaGraph_t,
-                        const cudaGraphNode_t *, size_t,
-                        struct cudaMemAllocNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphMemAllocNodeGetParams,
-                       (cudaGraphNode_t, struct cudaMemAllocNodeParams *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphAddMemFreeNode,
-                       (cudaGraphNode_t *, cudaGraph_t,
-                        const cudaGraphNode_t *, size_t, void *))
-GRAPH_NODE_UNSUPPORTED(cudaGraphMemFreeNodeGetParams,
-                       (cudaGraphNode_t, void *))
-#undef GRAPH_NODE_UNSUPPORTED
 
 }  // extern "C"

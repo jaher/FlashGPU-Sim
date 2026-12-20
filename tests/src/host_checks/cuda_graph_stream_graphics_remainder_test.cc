@@ -130,24 +130,24 @@ TEST(CudaGraphStreamGraphics, StreamAndGraphNodes) {
   EXPECT_EQ(num, 0u);
   alignas(8) static char token;
   void *node = nullptr;
-  EXPECT_EQ(cudaGraphAddMemcpyNodeFromSymbol(&node, &token, nullptr, 0, &token,
+  EXPECT_NE(cudaGraphAddMemcpyNodeFromSymbol(&node, &token, nullptr, 0, &token,
                                              &token, 4, 0, 2),
-            kNotSupported);
-  EXPECT_EQ(cudaGraphAddMemcpyNodeToSymbol(&node, &token, nullptr, 0, &token,
+            0);
+  EXPECT_NE(cudaGraphAddMemcpyNodeToSymbol(&node, &token, nullptr, 0, &token,
                                            &token, 4, 0, 1),
-            kNotSupported);
-  EXPECT_EQ(cudaGraphMemcpyNodeSetParamsFromSymbol(&token, &token, &token, 4, 0,
+            0);
+  EXPECT_NE(cudaGraphMemcpyNodeSetParamsFromSymbol(&token, &token, &token, 4, 0,
                                                    2),
-            kNotSupported);
-  EXPECT_EQ(
+            0);
+  EXPECT_NE(
       cudaGraphMemcpyNodeSetParamsToSymbol(&token, &token, &token, 4, 0, 1),
-      kNotSupported);
-  EXPECT_EQ(cudaGraphExecMemcpyNodeSetParamsFromSymbol(&token, &token, &token,
+      0);
+  EXPECT_NE(cudaGraphExecMemcpyNodeSetParamsFromSymbol(&token, &token, &token,
                                                        &token, 4, 0, 2),
-            kNotSupported);
-  EXPECT_EQ(cudaGraphExecMemcpyNodeSetParamsToSymbol(&token, &token, &token,
+            0);
+  EXPECT_NE(cudaGraphExecMemcpyNodeSetParamsToSymbol(&token, &token, &token,
                                                      &token, 4, 0, 1),
-            kNotSupported);
+            0);
   char params[128] = {};
   EXPECT_EQ(cudaGraphAddExternalSemaphoresSignalNode(&node, &token, nullptr, 0,
                                                      params),

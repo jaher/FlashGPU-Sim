@@ -1225,6 +1225,17 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v3(
                           dependencies_out, numDependencies_out);
 }
 
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo(
+    cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out,
+    unsigned long long *id_out, cudaGraph_t *graph_out,
+    const cudaGraphNode_t **dependencies_out,
+    const cudaGraphEdgeData **edgeData_out, size_t *numDependencies_out) {
+  return cudaStreamGetCaptureInfo_v3(stream, captureStatus_out, id_out,
+                                     graph_out, dependencies_out,
+                                     edgeData_out, numDependencies_out);
+}
+
 static cudaError_t update_capture_dependencies(
     cudaStream_t stream, cudaGraphNode_t *dependencies,
     size_t num_dependencies, unsigned int flags) {
@@ -1855,6 +1866,83 @@ __host__ cudaError_t CUDARTAPI cudaGraphMemcpyNodeSetParams1D(
   return g_last_cudaError = check_memcpy_params(&n->memcpy_params);
 }
 
+
+// Symbol memcpy nodes: the symbol is resolved to its device address
+// (with bounds validation) at add/set time and the node becomes a
+// plain 1D memcpy node, exactly as captured symbol copies do.
+static cudaError_t resolve_symbol_node(const void *symbol, size_t count,
+                                       size_t offset, void **address) {
+  if (!symbol) return cudaErrorInvalidSymbol;
+  void *base = nullptr;
+  size_t symbol_size = 0;
+  cudaError_t error = cudaGetSymbolAddress(&base, symbol);
+  if (error != cudaSuccess) return error;
+  error = cudaGetSymbolSize(&symbol_size, symbol);
+  if (error != cudaSuccess) return error;
+  if (offset > symbol_size || count > symbol_size - offset)
+    return cudaErrorInvalidValue;
+  *address = (char *)base + offset;
+  return cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphAddMemcpyNodeFromSymbol(
+    cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
+    const cudaGraphNode_t *pDependencies, size_t numDependencies, void *dst,
+    const void *symbol, size_t count, size_t offset,
+    enum cudaMemcpyKind kind) {
+  void *src = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &src);
+  if (error != cudaSuccess) return g_last_cudaError = error;
+  return add_node(pGraphNode, graph, pDependencies, numDependencies,
+                  cudaGraphNodeTypeMemcpy, [&](Node *node) {
+                    make_memcpy_1d(node, dst, src, count, kind);
+                    return check_memcpy_params(&node->memcpy_params);
+                  });
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphAddMemcpyNodeToSymbol(
+    cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
+    const cudaGraphNode_t *pDependencies, size_t numDependencies,
+    const void *symbol, const void *src, size_t count, size_t offset,
+    enum cudaMemcpyKind kind) {
+  void *dst = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &dst);
+  if (error != cudaSuccess) return g_last_cudaError = error;
+  return add_node(pGraphNode, graph, pDependencies, numDependencies,
+                  cudaGraphNodeTypeMemcpy, [&](Node *node) {
+                    make_memcpy_1d(node, dst, src, count, kind);
+                    return check_memcpy_params(&node->memcpy_params);
+                  });
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphMemcpyNodeSetParamsFromSymbol(
+    cudaGraphNode_t node, void *dst, const void *symbol, size_t count,
+    size_t offset, enum cudaMemcpyKind kind) {
+  void *src = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &src);
+  if (error != cudaSuccess) return g_last_cudaError = error;
+  std::lock_guard<std::mutex> guard(registry().lock);
+  Node *n = as_node(node);
+  if (!valid_node(n) || n->type != cudaGraphNodeTypeMemcpy)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  make_memcpy_1d(n, dst, src, count, kind);
+  return g_last_cudaError = check_memcpy_params(&n->memcpy_params);
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphMemcpyNodeSetParamsToSymbol(
+    cudaGraphNode_t node, const void *symbol, const void *src, size_t count,
+    size_t offset, enum cudaMemcpyKind kind) {
+  void *dst = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &dst);
+  if (error != cudaSuccess) return g_last_cudaError = error;
+  std::lock_guard<std::mutex> guard(registry().lock);
+  Node *n = as_node(node);
+  if (!valid_node(n) || n->type != cudaGraphNodeTypeMemcpy)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  make_memcpy_1d(n, dst, src, count, kind);
+  return g_last_cudaError = check_memcpy_params(&n->memcpy_params);
+}
+
 __host__ cudaError_t CUDARTAPI cudaGraphKernelNodeGetAttribute(
     cudaGraphNode_t hNode, enum cudaKernelNodeAttrID attr,
     union cudaKernelNodeAttrValue *value_out) {
@@ -2328,6 +2416,34 @@ __host__ cudaError_t CUDARTAPI cudaGraphExecMemcpyNodeSetParams(
 __host__ cudaError_t CUDARTAPI cudaGraphExecMemcpyNodeSetParams1D(
     cudaGraphExec_t hGraphExec, cudaGraphNode_t node, void *dst,
     const void *src, size_t count, enum cudaMemcpyKind kind) {
+  return exec_set_params(hGraphExec, node, cudaGraphNodeTypeMemcpy,
+                         [&](Node *n) {
+                           make_memcpy_1d(n, dst, src, count, kind);
+                           return check_memcpy_params(&n->memcpy_params);
+                         });
+}
+
+
+__host__ cudaError_t CUDARTAPI cudaGraphExecMemcpyNodeSetParamsFromSymbol(
+    cudaGraphExec_t hGraphExec, cudaGraphNode_t node, void *dst,
+    const void *symbol, size_t count, size_t offset,
+    enum cudaMemcpyKind kind) {
+  void *src = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &src);
+  if (error != cudaSuccess) return g_last_cudaError = error;
+  return exec_set_params(hGraphExec, node, cudaGraphNodeTypeMemcpy,
+                         [&](Node *n) {
+                           make_memcpy_1d(n, dst, src, count, kind);
+                           return check_memcpy_params(&n->memcpy_params);
+                         });
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphExecMemcpyNodeSetParamsToSymbol(
+    cudaGraphExec_t hGraphExec, cudaGraphNode_t node, const void *symbol,
+    const void *src, size_t count, size_t offset, enum cudaMemcpyKind kind) {
+  void *dst = nullptr;
+  cudaError_t error = resolve_symbol_node(symbol, count, offset, &dst);
+  if (error != cudaSuccess) return g_last_cudaError = error;
   return exec_set_params(hGraphExec, node, cudaGraphNodeTypeMemcpy,
                          [&](Node *n) {
                            make_memcpy_1d(n, dst, src, count, kind);
