@@ -1976,6 +1976,7 @@ ptx_instruction::ptx_instruction(
       case L1_OPTION:
       case L2_CACHE_HINT_OPTION:
       case L2_OPTION:
+      case EVICT_NORMAL_OPTION:
       case ALIGNED_OPTION:
       case B1024_TYPE:
       case GENERIC_OPTION:
